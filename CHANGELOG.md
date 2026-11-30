@@ -1,3 +1,22 @@
+## 0.6.0
+
+- Implement Windows direct bulk, interrupt and control transfers through
+  WinUSB. Positive transfer timeouts request cancellation of the individual
+  operation. Control transfers can select a claimed interface or function.
+- Implement Windows `UsbRequest` and `requestWait()` for bulk and interrupt
+  endpoints. Deliver each completion with its original request and buffer
+  slice, and cancel and drain outstanding I/O during release or cleanup.
+- Implement WinUSB pipe reset, abort, flush and policy operations, including
+  `getPipePolicy()` and `setPipePolicy()` for EP0.
+- Implement native WinUSB descriptor reads, live alternate-setting queries
+  and power-policy get/set operations.
+- Close both Windows device event streams when Dart receives a session-end
+  notification. Share transfer-buffer validation across platforms and document
+  when a queued request can be reused.
+- Extend Windows native test coverage for handle routing, policy bytes,
+  cancellation, deadlines and detach. Exercise discovery and session
+  retirement through Flutter integration tests.
+
 ## 0.5.0
 
 - Add a Windows x64 backend for USB discovery, attach/detach events, descriptor

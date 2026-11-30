@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -74,24 +75,51 @@ void main() {
       unsupported,
     );
     await expectLater(first.getFileDescriptor(), unsupported);
+    await expectLater(
+      first.requestWait(timeout: 0),
+      throwsA(isA<TimeoutException>()),
+    );
     if (device.getInterfaceCount() != 0) {
       final intf = device.getInterface(0);
-      await expectLater(first.getCurrentAlternateSetting(intf), unsupported);
+      final requiresClaim = throwsA(
+        isA<StateError>().having(
+          (error) => error.message,
+          'message',
+          'Not possible before claimInterface under Windows x64',
+        ),
+      );
+      await expectLater(first.getCurrentAlternateSetting(intf), requiresClaim);
       await expectLater(
         first.getDescriptor(intf, 1, 0, length: 18),
-        unsupported,
+        requiresClaim,
       );
       await expectLater(
         first.getPowerPolicy(intf, UsbConstants.AUTO_SUSPEND),
-        unsupported,
+        requiresClaim,
       );
       await expectLater(
         first.setPowerPolicy(intf, UsbConstants.AUTO_SUSPEND, Uint8List(1)),
-        unsupported,
+        requiresClaim,
+      );
+      await expectLater(
+        first.getDescriptor(intf, 3, 0, languageId: 0x10000, length: 18),
+        throwsRangeError,
+      );
+      await expectLater(
+        first.getDescriptor(intf, 1, 0, length: -1),
+        throwsRangeError,
+      );
+      await expectLater(
+        first.getPowerPolicy(intf, 0x100000000),
+        throwsRangeError,
+      );
+      await expectLater(
+        first.setPowerPolicy(intf, -1, Uint8List(1)),
+        throwsRangeError,
       );
       await expectLater(
         first.getPipePolicy(intf, null, UsbConstants.PIPE_TRANSFER_TIMEOUT),
-        unsupported,
+        throwsStateError,
       );
       await expectLater(
         first.setPipePolicy(
@@ -100,23 +128,29 @@ void main() {
           UsbConstants.PIPE_TRANSFER_TIMEOUT,
           Uint8List(4),
         ),
-        unsupported,
+        throwsStateError,
       );
       await expectLater(
         first.controlTransfer(0x40, 0, 0, 0, null, winUsbInterface: intf),
-        unsupported,
+        throwsStateError,
       );
       await expectLater(first.claimInterface(intf, force: true), unsupported);
-      await expectLater(
-        first.setInterface(intf),
-        throwsA(
-          isA<StateError>().having(
-            (error) => error.message,
-            'message',
-            'Not possible before claimInterface under Windows x64',
-          ),
-        ),
-      );
+      await expectLater(first.setInterface(intf), requiresClaim);
+      for (var i = 0; i < intf.getEndpointCount(); i++) {
+        final endpoint = intf.getEndpoint(i);
+        final type = endpoint.getType();
+        if (type != UsbConstants.USB_ENDPOINT_XFER_BULK &&
+            type != UsbConstants.USB_ENDPOINT_XFER_INT) {
+          continue;
+        }
+        final request = UsbRequest();
+        expect(await request.initialize(first, endpoint), isTrue);
+        expect(request.getEndpoint(), same(endpoint));
+        await expectLater(request.queue(null), throwsStateError);
+        expect(await request.cancel(), isFalse);
+        await request.close();
+        break;
+      }
     }
 
     await first.close();

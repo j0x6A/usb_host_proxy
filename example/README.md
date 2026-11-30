@@ -24,15 +24,18 @@ flutter run -d windows
 4. Click **Release** or **Close** to release the native resources you own.
    Attach and detach events refresh the list and appear in the log.
 
-Run the Windows integration smoke test from `example/`.
+Run the Windows integration tests from `example/`.
 
 ```powershell
 flutter test --no-pub -d windows integration_test/usb_windows_test.dart
+flutter test --no-pub -d windows integration_test/usb_windows_session_test.dart
 ```
 
 The smoke test runs discovery and, when a device is present, reads its metadata
-and opens and closes two logical connections. WinUSB claim, alternate-setting
-selection and physical detach require separate hardware verification.
+and opens and closes two logical connections. The session test replaces a live
+session and checks that both device event streams close. WinUSB claim,
+alternate-setting selection and physical detach require separate hardware
+verification.
 
 ## Android
 

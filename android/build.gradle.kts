@@ -1,5 +1,4 @@
 group = "dev.jx6A78.usb_host_proxy"
-version = "1.0-SNAPSHOT"
 
 buildscript {
     repositories {

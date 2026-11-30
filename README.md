@@ -1,10 +1,9 @@
 # usb_host_proxy
 
 A Flutter plugin for discovering and managing USB host devices on Android and
-Windows x64. Android supports bulk and control transfers and queued bulk or
-interrupt requests. Windows supports discovery, descriptors, device events,
-logical connections and interface claims; data transfers and WinUSB pipe,
-descriptor and policy operations are declared but remain unsupported.
+Windows x64. Both platforms support bulk and control transfers and queued bulk
+or interrupt requests. Windows also supports direct interrupt transfers,
+WinUSB pipe operations, native descriptor reads and power policies.
 
 The Android implementation uses Java and JNI. JNI lets Dart call Android classes;
 JNIgen generates the private bindings for those calls. Dart objects retain
@@ -16,8 +15,8 @@ physical discovery and descriptors, SetupAPI and Configuration Manager provide
 device information and attach/detach notifications, and WinUSB manages claimed
 functions. C++ owns USB validity and resource cleanup.
 
-The package is not configured for publication
-to pub.dev (`publish_to: none`). License: [BSD-3-Clause](LICENSE).
+The package is configured for private use (`publish_to: none`).
+[BSD-3-Clause license](LICENSE)
 
 ## What works
 
@@ -39,11 +38,11 @@ The Android backend implements the following operations.
 Descriptor getters use Android's existing descriptors. Applications can issue
 additional descriptor requests explicitly through `controlTransfer()`.
 
-- On other platforms, `UsbRequest.initialize()`, `queue()` and `cancel()` fail
-  with `UnsupportedError`; `transferredLength` and `getEndpoint()` return null.
+- On platforms without a backend, `UsbRequest.initialize()`, `queue()` and
+  `cancel()` fail with `UnsupportedError`. `transferredLength` and
+  `getEndpoint()` return null.
   `getClientData()` returns its current Dart value, `setClientData()` does
-  nothing, and `close()` does nothing. On Windows, all `UsbRequest` methods and
-  getters throw `UnsupportedError`.
+  nothing, and `close()` does nothing.
 - Windows-specific methods called on Android throw
   `UnsupportedError('Unsupported feature under Android')`.
 - `UsbAccessory` and Android Parcelable serialization are outside this API.
@@ -57,8 +56,11 @@ additional descriptor requests explicitly through `controlTransfer()`.
 | Read the hub-reported operating speed | `UsbDevice.getSpeed()` |
 | Check the last observed WinUSB binding | `UsbDevice.isWinUsbSupported()` |
 | Open and close an independent logical connection | `openDevice()`, `UsbDeviceConnection.close()` |
-| Claim, release and select an alternate setting | `claimInterface()`, `releaseInterface()`, `setInterface()` |
-| Read raw descriptors and serial numbers | `getRawDescriptors()`, `getSerial()`, `getSerialNumber()` |
+| Claim, release and manage alternate settings | `claimInterface()`, `releaseInterface()`, `setInterface()`, `getCurrentAlternateSetting()` |
+| Read descriptors and serial numbers | `getRawDescriptors()`, `getSerial()`, `getSerialNumber()`, `getDescriptor()` |
+| Transfer data or queue bulk and interrupt requests | `bulkTransfer()`, `controlTransfer()`, `UsbRequest`, `requestWait()` |
+| Manage WinUSB pipes and read or set pipe policies | `resetPipe()`, `abortPipe()`, `flushPipe()`, `getPipePolicy()`, `setPipePolicy()` |
+| Read or set a WinUSB function's power policy | `getPowerPolicy()`, `setPowerPolicy()` |
 
 Discovery includes devices with other function drivers. `isWinUsbSupported()`
 reads the last observed WinUSB driver binding without opening a function. Call
@@ -66,13 +68,12 @@ reads the last observed WinUSB driver binding without opening a function. Call
 exclusive access to each function. Interfaces in the same function can share
 native handles within one logical connection.
 
-Permission methods, `force: true`, file descriptors, configuration selection,
-transfers, queued requests and the WinUSB connection extensions throw
-`UnsupportedError('Unsupported feature under Windows x64')`. The new
-`getCurrentAlternateSetting()`, `getDescriptor()`, `getPowerPolicy()` and
-`setPowerPolicy()` signatures are present on both platforms as unsupported
-operations. Claim the interface before calling `setInterface()` or it throws
+Permission methods, `force: true`, file descriptors and configuration selection
+throw `UnsupportedError('Unsupported feature under Windows x64')`.
+Claim the interface before calling `setInterface()` or it throws
 `StateError('Not possible before claimInterface under Windows x64')`.
+A claim also opens the WinUSB function for `getDescriptor()`,
+`getPowerPolicy()` and `setPowerPolicy()`.
 
 See the [Windows backend guide](doc/windows_backend.md) for the connection and
 lifecycle contracts and the [diagnostic example](example/README.md#windows-x64)
@@ -81,8 +82,10 @@ for the Windows workflow.
 ## Requirements and installation
 
 Use Dart >=3.13.5 <4.0.0 and Flutter >=3.47.7. Run on Android API 28 (Android 9)
-or later with USB Host/OTG support, or on Windows x64. Building for Windows uses
-Visual Studio with the Desktop development with C++ workload and Windows SDK.
+or later with USB Host/OTG support, or on Windows 10 or 11 x64. Build for Android
+with Android SDK Platform 36 and a JDK supported by the Android build toolchain.
+Building for Windows uses Visual Studio with the Desktop development with C++
+workload and the Windows SDK.
 Add the local plugin to your app.
 
 ```yaml
@@ -220,15 +223,17 @@ buffer for a non-empty slice and updates only the received prefix. Positive
 results can be short. Zero and negative results pass through unchanged.
 Android handles the transfer timeout and size limits. The optional
 `winUsbInterface` control-transfer argument is Windows-specific. Passing it on
-Android throws `UnsupportedError`. Windows transfers are currently unsupported. See
-[Android UsbDeviceConnection](https://developer.android.com/reference/android/hardware/usb/UsbDeviceConnection).
+Android throws `UnsupportedError`. Windows applies WinUSB's native pipe policy
+and, for a positive timeout, a per-transfer cancellation deadline. See the
+[Windows transfer contracts](doc/windows_backend.md#transfers-and-requests)
+and [Android UsbDeviceConnection](https://developer.android.com/reference/android/hardware/usb/UsbDeviceConnection).
 
 Management calls and transfers may run concurrently, even on the same connection.
 Worker operations have **no guaranteed submission order (FIFO)**. Await
-operations that other calls depend on. Enumeration, permission checks,
+operations that other calls depend on. On Android, enumeration, permission checks,
 descriptor getters and FD/raw reads call JNI synchronously.
 
-`close()` immediately rejects new connection operations and prevents pending
+On Android, `close()` immediately rejects new connection operations and prevents pending
 work from starting native access. It wakes waiters for an available request and
 attempts to cancel queued transfers before waiting for native calls to return.
 It then receives available leftover completions and closes the native connection.
@@ -242,11 +247,12 @@ later close calls. Releasing a JNI reference is not a substitute for native clos
 ## Queued bulk and interrupt transfers
 
 Claim the interface, then initialize one `UsbRequest` for each transfer you want
-outstanding. A successful `queue()` means Android accepted the transfer.
+outstanding. A successful `queue()` means the native backend accepted the transfer.
 `requestWait()` can return any completed request from that connection. It returns
 the original Dart object and updates its `transferredLength` before delivery.
-Read the length when the result returns. The property holds the most recent
-completion delivered for that object, including when the object has been reused.
+Read the length when the result returns. On Windows, a failed or canceled
+completion returns the request with a null length. The property holds the most
+recent completion delivered for that object, including after reuse.
 
 Queue slices use the same relative `offset` and optional `length` as bulk and
 control transfers. OUT snapshots the submitted slice. IN reserves a writable
@@ -266,14 +272,17 @@ try {
     request.setClientData(buffer);
     if (!await request.initialize(connection, input) ||
         !await request.queue(buffer)) {
-      throw StateError('Android could not submit the USB request');
+      throw StateError('Could not submit the USB request');
     }
   }
   for (var i = 0; i < 2; i++) {
     final completed = await connection.requestWait(timeout: 1000);
-    if (completed == null) throw StateError('Android could not receive a request');
+    final length = completed?.transferredLength;
+    if (completed == null || length == null) {
+      throw StateError('USB request failed');
+    }
     final buffer = completed.getClientData() as Uint8List;
-    received.add(Uint8List.sublistView(buffer, 0, completed.transferredLength!));
+    received.add(Uint8List.sublistView(buffer, 0, length));
     await completed.close();
   }
 } finally {
@@ -281,7 +290,7 @@ try {
 }
 ```
 
-Each native waiter reserves one outstanding transfer on the connection. A
+On Android, each native waiter reserves one outstanding transfer on the connection. A
 `timeout: 0` call checks immediately for an unreserved transfer and, if one
 exists, makes a single nonblocking Android call. A positive timeout includes
 the wait for a reservation. Android receives the remaining time in one call and
@@ -290,12 +299,19 @@ defines the behavior for very large values. A timeout throws Dart
 waits indefinitely until a completion, a native wait error (`null`) or connection
 shutdown.
 
+On Windows, `timeout: 0` polls the connection's completion queue. A positive
+timeout waits for results even if no transfer has yet been queued. Expiry
+throws `TimeoutException` without canceling any transfer.
+
 `UsbRequest.cancel()` returns false for an unbound request or a released handle.
-The plugin rejects `UsbRequest.close()` with `StateError` until an accepted
-transfer's completion is received, even after successful `cancel()`. To keep
-the connection open, receive the request before closing it. Reinitializing an
-idle request releases the previous handle first. After `initialize()` returns
-false, the plugin reports no binding through `getEndpoint()` and permits a retry.
+On an open connection, wait for `requestWait()` to return the same request
+before queueing it again, reinitializing or closing it, including after
+successful cancellation. Earlier calls can fail with `StateError`. Android can
+accept them once the framework has received the completion, before it reaches
+Dart. Windows keeps the request busy until Dart handles the completion or
+discards it during connection cleanup. Reinitializing an idle request releases
+the previous handle first. After `initialize()` returns false, the plugin
+reports no binding through `getEndpoint()` and permits a retry.
 
 Connection close, observed detach and session disposal attempt to cancel and
 receive outstanding transfers before closing their handles. No wait from the
@@ -389,9 +405,11 @@ and [Activity launch modes](https://developer.android.com/guide/topics/manifest/
 
 ## Tests and verification limits
 
-The Windows backend has native descriptor and session tests and a Flutter
-integration smoke test. The Windows guide lists the commands and the hardware
-checks for WinUSB claims and physical detach. [Windows verification](doc/windows_backend.md#verification)
+The Windows backend has native descriptor and session tests plus Flutter
+integration tests for discovery and session retirement. Native session tests
+substitute WinUSB functions and use Win32 overlapped I/O to check cancellation
+and deadlines. The Windows guide lists the commands and the USB hardware
+checks. [Windows verification](doc/windows_backend.md#verification)
 
 | Area | Automated checks | Remaining JNI/device verification |
 | --- | --- | --- |
@@ -411,7 +429,7 @@ substituted at the test boundary. The example includes a manual checklist for
 physical hardware.
 
 From the root of a clean checkout with Flutter, a JDK and Android SDK Platform
-36 installed, run:
+36 installed, run the common and Android checks.
 
 ```powershell
 flutter pub get
@@ -425,10 +443,14 @@ flutter build apk --debug --config-only --no-pub
 
 cd android
 .\gradlew.bat :usb_host_proxy:testDebugUnitTest --console=plain --no-daemon
+.\gradlew.bat :usb_host_proxy:lint :app:lint --console=plain --no-daemon
 ```
 
 Flutter's Android configuration step creates the local Gradle launcher scripts
 and wrapper JAR. On macOS or Linux, use `./gradlew` from `example/android/`.
+If Android lint reports `PropertyEscape` on a Flutter-generated Windows SDK
+path, escape the drive colon in `example/android/local.properties` so the value
+starts with `C\:\\` for a path on drive C.
 Add `--offline` only after the Gradle dependencies are cached. See the
 [example README](example/README.md#dartjni-transfer-tests) for the Android
 integration command and [hardware scenarios](example/README.md).
@@ -437,8 +459,8 @@ integration command and [hardware scenarios](example/README.md).
 
 Read [the Android backend guide](doc/android_backend.md) for the source map,
 resource ownership, synchronization, Activity lifecycle and JNI regeneration.
-The library compiles against API 36; library and example both require API 28.
-The example inherits `compileSdk`/`targetSdk` from Flutter. Consuming applications
-choose their own `targetSdk`.
+The library compiles against API 36. The example inherits
+`compileSdk` and `targetSdk` from Flutter. Consuming applications choose their
+own `targetSdk`.
 
 Android API reference: [android.hardware.usb](https://developer.android.com/reference/android/hardware/usb/package-summary).

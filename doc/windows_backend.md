@@ -1,8 +1,9 @@
 # Windows x64 backend
 
 The Windows backend supports discovery, descriptor access, device events,
-logical connections and interface management through C++ and Dart FFI. Each
-Flutter engine has a native USB session shared by its `UsbManager` instances.
+logical connections, interface management and transfers through C++ and Dart FFI.
+It targets Windows 10 or 11 x64.
+Each Flutter engine has a native USB session shared by its `UsbManager` instances.
 Use it from the engine's root Dart isolate. The Flutter registrar provides the session ID, Dart
 holds opaque view references, and management operations use FFI. Session
 binding, discovery, native descriptor reads, WinUSB operations and device event
@@ -72,22 +73,90 @@ To select an alternate setting, first successfully claim the interface number,
 then pass the descriptor for the desired alternate to `setInterface()`. A
 missing claim throws
 `StateError('Not possible before claimInterface under Windows x64')`.
+On a claimed interface, `getCurrentAlternateSetting()` returns the live
+WinUSB value regardless of the alternate represented by the argument.
 [WinUSB alternate setting API](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_setcurrentalternatesetting)
 
 `hasPermission()`, `requestPermission()`, `requestPermissionWithPendingIntent()`,
-`claimInterface(force: true)`,
-`getFileDescriptor()`, `setConfiguration()`, data transfers, queued requests
-and the WinUSB connection extensions throw
+`claimInterface(force: true)`, `getFileDescriptor()` and `setConfiguration()` throw
 `UnsupportedError('Unsupported feature under Windows x64')`.
-The WinUSB connection extensions include the pipe methods,
-`getCurrentAlternateSetting()`, `getDescriptor()`, `getPowerPolicy()` and
-`setPowerPolicy()`. `controlTransfer()` remains unsupported with or without
-its `winUsbInterface` selector.
+
+## WinUSB descriptors and power policies
+
+`getDescriptor()` uses the primary handle for device and configuration
+descriptors. Other types use the handle of the claimed interface. WinUSB
+interprets the descriptor type, index, language ID and buffer capacity. The
+interface view selects a USB interface number, regardless of which alternate
+the view describes. The result contains the bytes reported by WinUSB.
+[WinUSB descriptor API](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getdescriptor)
+
+`getPowerPolicy()` and `setPowerPolicy()` use the function's primary handle.
+For power policies and primary-handle descriptor reads, select the function
+with a claimed interface or with the primary interface kept open by an
+associated claim. `AUTO_SUSPEND` uses one byte. `SUSPEND_DELAY` uses an
+unsigned 32-bit little-endian millisecond value. The setter forwards the
+supplied bytes and returns whether WinUSB accepted them. Windows and driver
+configuration determine whether selective suspend is available.
+[WinUSB power-policy get](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getpowerpolicy),
+[set](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_setpowerpolicy),
+[power management](https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/winusb-power-management)
+
+Native read failures throw `StateError` with the Windows error code. These
+synchronous WinUSB calls run on the Windows thread pool. Release, close and
+detach wait for an admitted synchronous call before freeing its handle.
+
+## Transfers and requests
+
+`bulkTransfer()` and `UsbRequest` support bulk and interrupt pipes in both
+directions. An endpoint uses its full address on its claimed interface. For an
+interface with multiple descriptor alternatives, the backend checks the live
+setting at submission. Single-setting interfaces need no query for routing.
+
+Control transfers require an open WinUSB function. For an interface recipient,
+`winUsbInterface` selects the claimed handle. If omitted, the low byte of
+`wIndex` selects the interface number. WinUSB supplies that byte from the
+handle on the wire. For an endpoint recipient, the low byte selects the
+address in an active alternate setting. An explicit interface must own that
+pipe. Device, default pipe and other recipients use the primary handle of the
+selected function. Pass a selector when more than one function is open and the
+packet does not identify a unique handle. WinUSB limits the data stage to
+4 KiB. [WinUSB control transfers](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_controltransfer)
+
+Direct transfers return an actual byte count or `-1` for native failure.
+A positive `timeout` requests cancellation of that transfer if it is still
+pending after the deadline. Timing starts at native submission and includes
+time waiting inside WinUSB. The deadline uses Windows active time, which
+excludes sleep and hibernation. Zero uses the native pipe policy alone. A
+cancellation can race a successful completion, and the future resolves from
+the terminal native result.
+[Windows active time](https://learn.microsoft.com/en-us/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryunbiasedinterrupttimeprecise)
+
+Each `UsbRequest.queue()` reports native acceptance. A request may be bound
+before claiming its interface and reuses no native I/O state from a previous
+submission. `requestWait()` returns the original request, with the successful
+count or a null count for failed or canceled I/O. A zero wait polls and a
+positive wait starts its budget at native registration. `TimeoutException`
+only expires the wait. A null timeout waits indefinitely. A queued request
+remains busy until Dart handles its completion or discards it during cleanup.
+
+Transfers share the Windows process thread pool. An outstanding operation has
+its own `OVERLAPPED`, completion event and native buffer. The system pool
+observes completion or a cancellation deadline without a sleeping worker for
+each transfer. OUT data is staged at submission. A successful IN completion
+copies only the returned prefix into the Dart slice at delivery. Wait requests
+match completions on their connection in native code.
+
+## Pipe operations
 
 For `getPipePolicy()` and `setPipePolicy()`, the interface selects the WinUSB
 context. A null endpoint denotes the default control pipe (EP0, `PipeID = 0`).
 A descriptor supplies its full `bEndpointAddress`, including direction. WinUSB
 determines which policies apply to the selected pipe and how they behave.
+An already-open primary handle remains selectable for EP0 while an associated
+claim keeps its function open. The getter returns the bytes reported by WinUSB
+or null on native failure. The setter forwards the caller's bytes unchanged.
+Reset clears a stall and resets the toggle, abort cancels pending I/O on the
+selected pipe, and flush discards WinUSB's cached data.
 [WinUSB pipe policies](https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/winusb-functions-for-pipe-policy-modification)
 
 ## Attachment lifetime
@@ -109,11 +178,20 @@ The streams broadcast runtime events without replay. Enumerate devices to
 obtain the initial list. Attach events report observed transitions, so the
 attachment may already be invalid by the time a listener receives the event.
 The pool posts events to the root isolate's receive port. Session retirement
-rejects new operations and schedules notification and connection cleanup. A
-superseded session also fails pending calls if its Dart isolate is still live.
+rejects new operations and schedules notification and connection cleanup.
+When Dart receives the retirement notification for a replaced session, it
+fails pending calls and closes both device event streams.
 A restarted root isolate binds a fresh session after the old handles close.
 Worker calls can complete in a different order from submission. Await dependent
 operations such as `claimInterface()` before `setInterface()`.
+
+Releasing an interface cancels and drains its pending operations before freeing
+its handle. The last release drains the function, including device-recipient
+control transfers. Other claims on the file keep their I/O during a nonfinal
+release. Connection close and detach reject new submissions, fail request
+waiters and discard unassigned queued results. Native handle teardown waits
+for terminal I/O, independent of Dart consumption. A driver that does not
+complete cancellation can delay cleanup.
 
 ## Verification
 
@@ -130,8 +208,14 @@ ctest --test-dir build/windows-tests -C Debug --output-on-failure
 Build or run the [diagnostic example](../example/README.md#windows-x64) with
 Flutter and the Windows C++ toolchain. The Windows smoke test checks discovery,
 the public error contract and two independent logical connections when the
-host exposes a USB device. Verify interface claims, release and alternate
-settings separately with suitable hardware. Composite hardware with multiple
-interfaces in one function is needed to check shared handles and native
-exclusivity across connections. Physical unplug/replug is needed to check
-notifications and invalidation against an actual attachment.
+host exposes a USB device. The Windows session integration test checks that
+replacing a live session closes both device event streams. The native session
+tests cover descriptor routing, power-policy byte values and detach during a
+descriptor read. On suitable hardware, verify claims, release, alternate
+settings, device and associated interface descriptors, and power-policy round
+trips. Composite hardware with multiple interfaces in one function is needed
+to check shared handles and native exclusivity across connections. Verify EP0
+and endpoint policy round trips, device and associated-interface control, and
+direct and queued bulk and interrupt reads and writes. Check byte counts for
+immediate and deferred WinUSB completions, cancellation during release, close
+and unplug, and fresh device views after reconnecting.

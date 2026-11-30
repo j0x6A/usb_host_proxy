@@ -111,6 +111,7 @@ bool IsImmediate(Operation op) {
     case Operation::open:
     case Operation::winusb_supported:
     case Operation::interface_position:
+    case Operation::connection_active:
       return true;
     default:
       return false;
@@ -171,7 +172,8 @@ extern "C" USB_HOST_PROXY_EXPORT usb_host_proxy::FfiReply* usb_host_proxy_call(
     try {
       if (IsImmediate(operation)) {
         result->Set(session ? session->Call(operation, subject, 0, a, b, c, d)
-                            : Reply{Status::invalid});
+                            : Reply{operation == Operation::connection_active
+                                        ? Status::ok : Status::invalid});
       } else {
         result->Set(Error("Windows USB operation requires asynchronous dispatch"));
       }
@@ -181,6 +183,40 @@ extern "C" USB_HOST_PROXY_EXPORT usb_host_proxy::FfiReply* usb_host_proxy_call(
     return result.release();
   } catch (...) {
     return nullptr;
+  }
+}
+
+extern "C" USB_HOST_PROXY_EXPORT uint8_t* usb_host_proxy_allocate_buffer(
+    uint32_t length) noexcept {
+  try {
+    return new uint8_t[length];
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+extern "C" USB_HOST_PROXY_EXPORT void usb_host_proxy_free_buffer(
+    uint8_t* buffer) noexcept {
+  delete[] buffer;
+}
+
+// Own the staging buffer even on session lookup or scheduling failure.
+extern "C" USB_HOST_PROXY_EXPORT int32_t usb_host_proxy_submit_io(
+    uint64_t id, int64_t request, int32_t op, int64_t connection, int64_t device,
+    int32_t configuration, int32_t interface_index, int32_t endpoint,
+    uint64_t value, int64_t timeout, uint32_t length, uint8_t* buffer) noexcept {
+  using namespace usb_host_proxy;
+  IoArguments arguments{device, configuration, interface_index, endpoint,
+                        value, timeout, length,
+                        std::unique_ptr<uint8_t[]>(buffer)};
+  try {
+    const auto session = FindSession(id);
+    return static_cast<int32_t>(session
+        ? session->SubmitIo(request, static_cast<Operation>(op), connection,
+                            std::move(arguments))
+        : Status::invalid);
+  } catch (...) {
+    return static_cast<int32_t>(Status::native_error);
   }
 }
 

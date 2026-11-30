@@ -4,18 +4,9 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:usb_host_proxy/usb_host_proxy.dart';
 
-/// Contracts for unsupported queued requests without native USB access.
+/// Request state before any native USB connection is opened.
 void main() {
-  final windowsUnsupported = throwsA(
-    isA<UnsupportedError>().having(
-      (error) => error.message,
-      'message',
-      'Unsupported feature under Windows x64',
-    ),
-  );
-  final unsupported = Platform.isWindows
-      ? windowsUnsupported
-      : throwsUnsupportedError;
+  final noBackend = !Platform.isAndroid && !Platform.isWindows;
 
   test('UsbRequest getters and caller data remain unimplemented', () {
     final request = UsbRequest();
@@ -24,14 +15,25 @@ void main() {
     request.setClientData(null);
     expect(request.getEndpoint(), isNull);
     expect(request.transferredLength, isNull);
-  }, skip: Platform.isWindows);
+  }, skip: !noBackend);
 
-  test('Windows rejects request getters and caller data', () {
+  test('An unbound Windows request has Dart-only state', () async {
     final request = UsbRequest();
-    expect(() => request.setClientData(Object()), windowsUnsupported);
-    expect(request.getClientData, windowsUnsupported);
-    expect(request.getEndpoint, windowsUnsupported);
-    expect(() => request.transferredLength, windowsUnsupported);
+    final context = Object();
+    final buffer = Uint8List.fromList([1, 2]);
+    request.setClientData(context);
+    expect(request.getEndpoint(), isNull);
+    expect(request.transferredLength, isNull);
+    await expectLater(
+      request.initialize(_NoConnection(), _NoEndpoint()),
+      throwsArgumentError,
+    );
+    await expectLater(request.queue(buffer), throwsStateError);
+    expect(buffer, [1, 2]);
+    expect(await request.cancel(), isFalse);
+    await request.close();
+    await request.close();
+    expect(request.getClientData(), same(context));
   }, skip: !Platform.isWindows);
 
   test(
@@ -41,23 +43,20 @@ void main() {
       final buffer = Uint8List.fromList([9, 128, 255, 8]);
       await expectLater(
         request.initialize(_NoConnection(), _NoEndpoint()),
-        unsupported,
+        throwsUnsupportedError,
       );
       await expectLater(
         request.queue(buffer, offset: 1, length: 2),
-        unsupported,
+        throwsUnsupportedError,
       );
       expect(buffer, [9, 128, 255, 8]);
-      await expectLater(request.cancel(), unsupported);
-      if (Platform.isWindows) {
-        await expectLater(request.close(), windowsUnsupported);
-      } else {
-        await request.close();
-        await request.close();
-        expect(request.getEndpoint(), isNull);
-        expect(request.transferredLength, isNull);
-      }
+      await expectLater(request.cancel(), throwsUnsupportedError);
+      await request.close();
+      await request.close();
+      expect(request.getEndpoint(), isNull);
+      expect(request.transferredLength, isNull);
     },
+    skip: !noBackend,
   );
 
   test(
@@ -66,17 +65,18 @@ void main() {
       final request = UsbRequest();
       await expectLater(
         request.queue(null, offset: -1, length: 2),
-        unsupported,
+        throwsUnsupportedError,
       );
       await expectLater(
         request.queue(Uint8List(0).asUnmodifiableView()),
-        unsupported,
+        throwsUnsupportedError,
       );
       await expectLater(
         request.queue(Uint8List.fromList([1]).asUnmodifiableView()),
-        unsupported,
+        throwsUnsupportedError,
       );
     },
+    skip: !noBackend,
   );
 }
 

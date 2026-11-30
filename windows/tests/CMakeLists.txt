@@ -13,7 +13,7 @@ target_link_libraries(usb_discovery_test PRIVATE cfgmgr32 setupapi)
 add_executable(usb_session_test usb_session_test.cpp ../usb_session.cpp
   "${DART_SDK_DIR}/include/dart_api_dl.c")
 target_include_directories(usb_session_test PRIVATE "${DART_SDK_DIR}/include")
-target_link_libraries(usb_session_test PRIVATE cfgmgr32)
+target_link_libraries(usb_session_test PRIVATE cfgmgr32 mincore)
 
 foreach(test IN ITEMS usb_discovery_test usb_session_test)
   target_compile_features(${test} PRIVATE cxx_std_17)

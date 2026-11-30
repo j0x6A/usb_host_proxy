@@ -192,12 +192,14 @@ result. Dart copies the positive IN prefix before delivering the wait future.
 
 Dart registers a token and its destination before JNI submission. A Java
 completion carries that token and the length and bytes from that submission.
-The token survives a new binding on the same Dart object and can be delivered
-before the queue acknowledgement. Java sends `requestDiscarded(token)` for
-rejected or abandoned submissions, including when session disposal has already
-settled a wait callback before the worker can publish its result. A success
-already posted to Dart keeps its destination until Dart handles it. This
-internal event does not depend on listeners to the device streams.
+The Java request becomes available after the framework wait receives the
+completion. That can precede delivery in Dart. The token survives a new binding
+on the same Dart object and can be delivered before the queue acknowledgement.
+Java sends `requestDiscarded(token)` for rejected or abandoned submissions,
+including when session disposal has already settled a wait callback before the
+worker can publish its result. A success already posted to Dart keeps its
+destination until Dart handles it. This internal event does not depend on
+listeners to the device streams.
 
 Each native receiver needs a reservation. Java waits on the connection monitor
 when every outstanding transfer is reserved or the queue is empty. Accepted
@@ -211,8 +213,8 @@ to Android, which defines its native timeout behavior. Dart maps timeouts to
 queueing and the completion stream.
 
 Cancel returns false for an unbound request or a released handle. The plugin
-rejects closing or reinitializing a request with an unreceived
-transfer. This includes a successfully cancelled transfer. Closing an idle
+rejects closing or reinitializing a request while its transfer is still
+pending in Java, including after successful cancellation. Closing an idle
 binding frees the old handle before a new initialization. If the session has
 ended while an idle handle is still present, request close reports `StateError`.
 After `initialize` returns false, the plugin exposes no endpoint for that binding.
@@ -314,10 +316,17 @@ KGP tooling 2.4.0 with `apply false` for Flutter's version validation. Its
 toolchain compatibility. Their deprecation warnings require a future toolchain
 migration, not a change of source language.
 
-Bindings are committed. Regenerate after changing the Java surface or exported
-comments, using Android SDK platform 36:
+The Android example pairs AGP 9.1.0 with Gradle 9.3.1. AGP requires JDK 17 or
+later, subject to the Gradle release's JVM support.
+[AGP 9.1 requirements](https://developer.android.com/build/releases/agp-9-1-0-release-notes),
+[Gradle Java compatibility](https://docs.gradle.org/9.3.1/userguide/compatibility.html)
+
+The committed bindings use JNIgen 1.0.1. The development dependency pins that
+version so a fresh checkout uses the same generator. Regenerate after changing
+the Java surface or exported comments, using Android SDK Platform 36.
 
 ```sh
+flutter pub get
 dart run tool/jnigen.dart /path/to/Android/Sdk
 ```
 

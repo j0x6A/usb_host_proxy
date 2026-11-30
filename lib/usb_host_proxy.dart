@@ -1,7 +1,7 @@
 /// USB host device discovery and management for Android and Windows x64.
 ///
 /// Android uses JNI for USB host operations, events and transfers. Windows uses
-/// Dart FFI for discovery, descriptors, events and WinUSB interface management.
+/// Dart FFI for discovery, descriptors, events, and WinUSB management and I/O.
 ///
 /// Android USB Host classes and protocol constants are represented without
 /// UsbAccessory. Management workers handle opening, serial reads, interface and
@@ -20,8 +20,9 @@
 /// Java overloads share one Dart method with named optional arguments. Static
 /// UsbDevice name/ID conversions use getDeviceIdFromName/getDeviceNameFromId
 /// because their Android names are already used by instance methods in Dart.
-/// Transfers run on session workers and operate on Uint8List slices. An IN
-/// transfer copies the received prefix into the caller's view. [UsbRequest]
+/// Transfers start on session workers and operate on Uint8List slices. Windows
+/// completes pending I/O through the Windows thread pool. An IN transfer
+/// copies the received prefix into the caller's view. [UsbRequest]
 /// queues bulk or interrupt transfers and the connection receives completions.
 ///
 /// Android Parcelable members (CREATOR, describeContents, writeToParcel and

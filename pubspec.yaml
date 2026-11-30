@@ -1,6 +1,6 @@
 name: usb_host_proxy
-description: USB Host management on Android and Windows, with transfers on Android.
-version: 0.5.0
+description: USB Host management and transfers on Android and Windows.
+version: 0.6.0
 publish_to: none
 
 environment:
@@ -14,7 +14,7 @@ dependencies:
 
 dev_dependencies:
   flutter_lints: ^6.0.0
-  jnigen: ^1.0.1
+  jnigen: 1.0.1
 
 flutter:
   plugin:

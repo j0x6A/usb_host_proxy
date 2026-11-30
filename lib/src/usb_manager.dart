@@ -42,6 +42,7 @@ class UsbManager {
   /// deduplication. Stored Activity intents are treated as silent initial state.
   /// Windows attach events report observed transitions. An attachment may be
   /// invalidated by the time a listener receives its event.
+  /// The stream closes when Dart receives notification that the session ended.
   Stream<UsbDevice> get deviceAttached {
     if (Platform.isAndroid) return AndroidUsb.instance.deviceAttached;
     if (Platform.isWindows) return WindowsUsb.instance.deviceAttached;
@@ -60,6 +61,7 @@ class UsbManager {
   /// Before Dart adds an event to the stream, Android drops a queued detach if
   /// enumeration or an attach event has already exposed a newer same-name view.
   /// A subscription can still deliver a detach buffered before that exposure.
+  /// The stream follows the same session lifetime as [deviceAttached].
   Stream<UsbDevice> get deviceDetached {
     if (Platform.isAndroid) return AndroidUsb.instance.deviceDetached;
     if (Platform.isWindows) return WindowsUsb.instance.deviceDetached;

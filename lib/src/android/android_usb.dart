@@ -4,6 +4,7 @@ import 'dart:ui';
 
 import 'package:jni/jni.dart';
 
+import '../transfer_buffer.dart';
 import '../usb_configuration.dart';
 import '../usb_constants.dart';
 import '../usb_device.dart';
@@ -111,24 +112,13 @@ void _checkJniInt(int value, String name) {
   int? length,
   bool input,
 ) {
-  final size = buffer?.length ?? 0;
-  RangeError.checkValueInInterval(offset, 0, size, 'offset');
-  final count = length ?? size - offset;
-  RangeError.checkValueInInterval(count, 0, size - offset, 'length');
-  _checkJniInt(count, 'length');
-
-  if (input && count > 0) {
-    // Uint8List has no writability flag. Check before submitting USB I/O.
-    final target = buffer!;
-    try {
-      target[offset] = target[offset];
-    } on UnsupportedError {
-      throw ArgumentError(
-        'A non-empty USB IN transfer requires a writable buffer',
-      );
-    }
-  }
-
+  final count = checkedTransferLength(
+    buffer,
+    offset,
+    length,
+    input: input,
+    maximum: 0x7fffffff,
+  );
   final bytes = buffer == null ? null : JByteArray(count);
   try {
     if (!input && count > 0) bytes!.setRange(0, count, buffer!, offset);

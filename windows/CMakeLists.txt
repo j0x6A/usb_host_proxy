@@ -30,7 +30,7 @@ target_include_directories(${PLUGIN_NAME}
   PRIVATE "${DART_INCLUDE_DIR}"
 )
 target_link_libraries(${PLUGIN_NAME} PRIVATE
-  flutter flutter_wrapper_plugin cfgmgr32 setupapi winusb
+  flutter flutter_wrapper_plugin cfgmgr32 setupapi winusb mincore
 )
 
 set(usb_host_proxy_bundled_libraries "" PARENT_SCOPE)

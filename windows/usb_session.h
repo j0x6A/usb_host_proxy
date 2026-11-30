@@ -7,6 +7,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 
 #include "usb_discovery.h"
@@ -15,6 +16,7 @@ namespace usb_host_proxy {
 
 enum class Status : int32_t {
   ok, invalid, foreign, range, preclaim, absent, native_error,
+  argument, timeout,
 };
 
 // Operation numbers shared with the Windows Dart adapter.
@@ -38,6 +40,21 @@ enum class Operation : int32_t {
   winusb_supported = 16,
   interface_position = 17,
   device_serial = 18,
+  get_alternate = 19,
+  connection_active = 20,
+  transfer = 21,
+  control = 22,
+  queue = 23,
+  cancel = 24,
+  request_wait = 25,
+  reset_pipe = 26,
+  abort_pipe = 27,
+  flush_pipe = 28,
+  get_pipe_policy = 29,
+  set_pipe_policy = 30,
+  get_descriptor = 31,
+  get_power_policy = 32,
+  set_power_policy = 33,
 };
 
 struct Reply {
@@ -48,6 +65,18 @@ struct Reply {
 
 Reply Error(std::string_view message);
 
+// Descriptor coordinates are ordinals. value carries USB setup fields, a
+// policy ID or a submission token. For get_descriptor, the low word is
+// wValue (type and index) and the next word is the language ID.
+struct IoArguments {
+  int64_t device;
+  int32_t configuration, interface_index, endpoint;
+  uint64_t value;
+  int64_t timeout;
+  uint32_t length;
+  std::unique_ptr<uint8_t[]> buffer;
+};
+
 class UsbSession : public std::enable_shared_from_this<UsbSession> {
  public:
   explicit UsbSession(std::shared_ptr<UsbSession> previous = nullptr);
@@ -57,6 +86,8 @@ class UsbSession : public std::enable_shared_from_this<UsbSession> {
   Status Bind(int64_t request, int64_t port);
   Status Submit(int64_t request, Operation op, int64_t subject, int64_t related,
                 int32_t a, int32_t b);
+  Status SubmitIo(int64_t request, Operation op, int64_t connection,
+                  IoArguments arguments);
   void End(bool notify);
   void Stop();
   Reply Call(Operation op, int64_t subject, int64_t related,
@@ -84,7 +115,9 @@ class UsbSession : public std::enable_shared_from_this<UsbSession> {
   static void CALLBACK RunStop(PTP_CALLBACK_INSTANCE instance,
       void* context, PTP_WORK) noexcept;
   Status QueueLocked(int64_t request, Operation op, int64_t subject,
-                     int64_t related, int32_t a, int32_t b);
+                     int64_t related, int32_t a, int32_t b,
+                     std::optional<IoArguments> io = std::nullopt);
+  std::shared_ptr<Connection> FindConnection(int64_t id);
   Reply Start();
   void InvalidateLocked(bool notify);
   bool Complete(const AsyncCall& call, const Reply& reply);
@@ -93,6 +126,7 @@ class UsbSession : public std::enable_shared_from_this<UsbSession> {
   bool PendingRemovalLocked(const std::wstring& path) const;
   void Observe(std::wstring path, bool notify);
   void Emit(int kind, const DeviceState& device);
+  void BeginClosingConnections(const DeviceState* device);
   void Close(int64_t id, const std::shared_ptr<Connection>& connection);
   void RefreshDevices();
   Reply Open(int64_t id);
