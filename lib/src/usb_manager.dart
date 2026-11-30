@@ -1,17 +1,20 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:jni/jni.dart' show JObject;
+
 import 'android/android_usb.dart';
 import 'usb_device.dart';
 import 'usb_device_connection.dart';
+import 'windows/windows_usb.dart';
 
 // Preserve Android's public constant names.
 // ignore_for_file: constant_identifier_names
 
 /// USB host discovery, permissions, connections, and device lifecycle events.
 ///
-/// Android uses JNI references to the original framework objects. Other
-/// platforms retain their unimplemented placeholder behavior.
+/// Android uses JNI references to the original framework objects. Windows x64
+/// uses Dart FFI with the native Windows USB APIs.
 /// Managers share an engine session; creating another manager does not create
 /// an independent device registry. Use the engine's root Dart isolate.
 class UsbManager {
@@ -34,54 +37,66 @@ class UsbManager {
 
   /// Stream of newly attached devices.
   ///
-  /// Broadcast stream without replay. USB attachment that starts the app is
-  /// initial state available through [getDeviceList], not a replayed event.
-  /// Runtime Activity intents and broadcasts share attachment deduplication.
-  /// A stored Activity intent read after recreation is also silent initial state.
-  Stream<UsbDevice> get deviceAttached => Platform.isAndroid
-      ? AndroidUsb.instance.deviceAttached
-      : const Stream.empty();
+  /// Broadcast stream without replay. Use [getDeviceList] for initial state.
+  /// On Android, runtime Activity intents and broadcasts share attachment
+  /// deduplication. Stored Activity intents are treated as silent initial state.
+  /// Windows attach events report observed transitions. An attachment may be
+  /// invalidated by the time a listener receives its event.
+  Stream<UsbDevice> get deviceAttached {
+    if (Platform.isAndroid) return AndroidUsb.instance.deviceAttached;
+    if (Platform.isWindows) return WindowsUsb.instance.deviceAttached;
+    return const Stream.empty();
+  }
 
   /// Stream of device views for names removed from the observed device list.
   ///
-  /// Device views and all their descendants are invalidated before notification;
-  /// connection cleanup has started but may still be finishing admitted calls.
-  /// The payload refers to an inert Java view: only its name, equality and hash
-  /// remain usable. Technical JNI references may stay until Dart GC.
+  /// Device views and all their descendants are invalidated before notification.
+  /// Android cleanup may still be finishing admitted calls when the event is
+  /// published. Windows publishes the event after closing native handles.
+  /// The payload refers to an inert native view. Its name, equality and hash
+  /// remain usable.
   /// Cleanup does not require a subscriber. The manager remains usable when the
   /// device list becomes empty.
-  /// Before Dart adds an event to the stream, Java drops a queued detach if
+  /// Before Dart adds an event to the stream, Android drops a queued detach if
   /// enumeration or an attach event has already exposed a newer same-name view.
   /// A subscription can still deliver a detach buffered before that exposure.
-  Stream<UsbDevice> get deviceDetached => Platform.isAndroid
-      ? AndroidUsb.instance.deviceDetached
-      : const Stream.empty();
+  Stream<UsbDevice> get deviceDetached {
+    if (Platform.isAndroid) return AndroidUsb.instance.deviceDetached;
+    if (Platform.isWindows) return WindowsUsb.instance.deviceDetached;
+    return const Stream.empty();
+  }
 
   /// Returns devices keyed by the name returned by [UsbDevice.getDeviceName].
   ///
   /// Does not open devices or request permission. Enumeration can report detach
   /// for a previously known device that is now absent, but does not emit attach
-  /// for every listed device. Returns current framework views without copying
-  /// descriptor fields. Older views stay valid only until observed removal or
-  /// session termination; they cannot access a later device with the same name.
+  /// for every listed device. Returns views of native descriptors. Observed
+  /// removal or session termination permanently invalidates those views.
   /// Android adapter equality and hashing follow the device name, independently
   /// of wrapper identity.
   ///
   /// On Android the enumeration itself is synchronous JNI work and returns an
-  /// empty map if the USB service is unavailable. Other platforms currently
-  /// return an empty map.
-  Future<Map<String, UsbDevice>> getDeviceList() async => Platform.isAndroid
-      ? AndroidUsb.instance.getDeviceList()
-      : <String, UsbDevice>{};
+  /// empty map if the USB service is unavailable. Windows discovers devices
+  /// independently of their function drivers. Its list reflects attachments
+  /// that were valid when native code published the reply.
+  Future<Map<String, UsbDevice>> getDeviceList() async {
+    if (Platform.isAndroid) return AndroidUsb.instance.getDeviceList();
+    if (Platform.isWindows) return WindowsUsb.instance.getDeviceList();
+    return <String, UsbDevice>{};
+  }
 
   /// Whether the application currently has permission to access [device].
   ///
   /// Android's result is returned for a still-valid descriptor view. Objects
   /// from another engine or implementation are rejected. The framework check runs
-  /// synchronously despite this method returning a Future. Other platforms
-  /// currently return false. Invalidated Android views fail with [StateError].
-  Future<bool> hasPermission(UsbDevice device) async =>
-      Platform.isAndroid ? AndroidUsb.instance.hasPermission(device) : false;
+  /// synchronously despite this method returning a Future. Invalidated Android
+  /// views fail with [StateError]. Windows reports access at claim time and this
+  /// method throws [UnsupportedError].
+  Future<bool> hasPermission(UsbDevice device) async {
+    if (Platform.isAndroid) return AndroidUsb.instance.hasPermission(device);
+    if (Platform.isWindows) unsupportedWindowsFeature();
+    return false;
+  }
 
   /// Requests access and waits for Android's decision for this request.
   ///
@@ -93,19 +108,51 @@ class UsbManager {
   /// Starting a new request with an invalidated device fails with [StateError].
   /// A decision already completed by Java is preserved despite delayed delivery.
   /// Use [hasPermission] to check current access.
-  /// Other platforms currently return false without requesting anything.
-  Future<bool> requestPermission(UsbDevice device) async => Platform.isAndroid
-      ? AndroidUsb.instance.requestPermission(device)
-      : false;
+  /// On Windows, throws [UnsupportedError].
+  Future<bool> requestPermission(UsbDevice device) async {
+    if (Platform.isAndroid) {
+      return AndroidUsb.instance.requestPermission(device);
+    }
+    if (Platform.isWindows) unsupportedWindowsFeature();
+    return false;
+  }
+
+  /// Submits an Android USB permission request using the caller's PendingIntent.
+  ///
+  /// [pendingIntent] must reference an `android.app.PendingIntent`. Android
+  /// delivers the decision to that intent. This future completes when the
+  /// framework call returns. The caller owns the intent and its JNI
+  /// reference. The plugin does not cancel the intent or receive its reply.
+  /// A different Java object fails with [ArgumentError].
+  /// An invalidated device or a session ending during submission can fail the
+  /// future with [StateError].
+  /// On Windows, throws [UnsupportedError].
+  Future<void> requestPermissionWithPendingIntent(
+    UsbDevice device,
+    JObject pendingIntent,
+  ) async {
+    if (Platform.isAndroid) {
+      return AndroidUsb.instance.requestPermissionWithPendingIntent(
+        device,
+        pendingIntent,
+      );
+    }
+    if (Platform.isWindows) unsupportedWindowsFeature();
+    throw UnsupportedError('USB permission requests require Android');
+  }
 
   /// Opens [device], or returns null if it cannot be opened.
   ///
   /// Does not request permission implicitly. Android exceptions are propagated.
-  /// A view from an ended device lifetime fails with [StateError], even if Android
-  /// reuses its name. Another engine/implementation fails with [ArgumentError].
-  /// An open attempt invalidated by observed detach closes any late native result
-  /// and fails with [StateError]. Session termination also fails pending opens.
-  /// A closed connection is never reused. Other platforms return null.
-  Future<UsbDeviceConnection?> openDevice(UsbDevice device) async =>
-      Platform.isAndroid ? AndroidUsb.instance.openDevice(device) : null;
+  /// Opening an invalidated device view fails with [StateError]. A device from
+  /// another engine or implementation fails with [ArgumentError].
+  /// On Android, observed detach invalidates pending opens and closes any late
+  /// native connection. Windows validates the attachment when creating an
+  /// independent logical connection. Native function access starts with
+  /// `claimInterface()`. Session termination fails pending opens.
+  Future<UsbDeviceConnection?> openDevice(UsbDevice device) async {
+    if (Platform.isAndroid) return AndroidUsb.instance.openDevice(device);
+    if (Platform.isWindows) return WindowsUsb.instance.openDevice(device);
+    return null;
+  }
 }

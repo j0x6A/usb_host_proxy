@@ -1,12 +1,13 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:usb_host_proxy/usb_host_proxy.dart';
 import 'package:usb_host_proxy_example/main.dart';
 
-// These tests exercise UI policy and result ownership, not JNI or Android USB.
+// These tests exercise UI policy and result ownership with fake native results.
 // Controlled futures model ordering explicitly; test timeouts are not permission
 // timeouts. The screen is disposed before each fake's event controllers close.
 void main() {
@@ -76,6 +77,63 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('Windows uses logical open, metadata and alternate settings', (
+    tester,
+  ) async {
+    first.winUsbSupported = true;
+    manager.onCheck = (_) => throw UnsupportedError('Windows permission');
+    connection.onFileDescriptor = () =>
+        throw UnsupportedError('Windows file descriptor');
+    connection.onSetInterface = () async {
+      if (connection.claims == 0) {
+        throw StateError(
+          'Not possible before claimInterface under Windows x64',
+        );
+      }
+      return true;
+    };
+
+    await launch(tester);
+    await select(tester, 'A');
+    expect(find.text('WinUSB driver binding: present'), findsOneWidget);
+    expect(find.text('Permission: Unsupported'), findsOneWidget);
+    expect(find.text('Request Permission'), findsOneWidget);
+    expect(enabled(tester, 'permission'), isFalse);
+    expect(find.text('Force claim: Unsupported'), findsOneWidget);
+    expect(
+      tester.widget<SwitchListTile>(find.byKey(const Key('force'))).onChanged,
+      isNull,
+    );
+    expect(manager.checks, 0);
+    await press(tester, 'open');
+    expect(find.text('Read connection'), findsOneWidget);
+    await press(tester, 'read');
+    expect(find.text('Serial number: Fixture serial'), findsOneWidget);
+    expect(find.textContaining('Raw descriptors: 3 bytes'), findsOneWidget);
+    expect(connection.rawReads, 1);
+    expect(find.text('File descriptor: Unsupported'), findsOneWidget);
+
+    await selectInterface(tester, 1);
+    await press(tester, 'set-interface');
+    expect(
+      find.textContaining(
+        'Not possible before claimInterface under Windows x64',
+      ),
+      findsOneWidget,
+    );
+    await press(tester, 'claim');
+    expect(connection.lastForce, isFalse);
+    await press(tester, 'set-interface');
+    expect(connection.lastInterface, same(first.interfaces[1]));
+    expect(find.text('Set Interface 0 alt 1: true'), findsOneWidget);
+    await press(tester, 'release');
+    manager.detached.add(FakeDevice('A')..invalidated = true);
+    await tester.pumpAndSettle();
+    expect(connection.closes, 0);
+    await press(tester, 'close');
+    expect(connection.closes, 1);
+  }, variant: TargetPlatformVariant({TargetPlatform.windows}));
+
   testWidgets(
     'Enumerates automatically, handles empty state and attach refresh',
     (tester) async {
@@ -131,7 +189,12 @@ void main() {
       expect(enabled(tester, 'open'), isFalse);
       await press(tester, 'read');
       expect(find.text('File descriptor: 42'), findsOneWidget);
+      expect(find.text('Serial number: Fixture serial'), findsOneWidget);
+      expect(find.text('WinUSB driver binding: Unsupported'), findsOneWidget);
       expect(find.textContaining('3 bytes: 01 02 ff'), findsOneWidget);
+      await press(tester, 'set-interface');
+      expect(find.text('Set Interface 0 alt 0: true'), findsOneWidget);
+      expect(connection.lastInterface, same(first.interfaces[0]));
       // Release is offered before Claim; its actual result is not inferred by UI.
       connection.releaseResult = false;
       await press(tester, 'release');
@@ -693,6 +756,10 @@ void main() {
   testWidgets(
     'Sections keep their structure, size and position across USB states',
     (tester) async {
+      final windows = defaultTargetPlatform == TargetPlatform.windows;
+      final fdPlaceholder = windows
+          ? 'File descriptor: Unsupported'
+          : 'File descriptor: ';
       manager.devices.clear();
       await launch(tester);
       await tester.binding.setSurfaceSize(const Size(500, 2400));
@@ -705,6 +772,7 @@ void main() {
         'devices',
         'selected-device',
         'device-info',
+        'winusb-status',
         'permission-status',
         'connection-status',
         'operation-status',
@@ -713,6 +781,7 @@ void main() {
         'close',
         'read',
         'file-descriptor',
+        'serial-number',
         'raw-panel',
         'interface-controls',
         'interfaces',
@@ -721,6 +790,7 @@ void main() {
         'force',
         'claim',
         'release',
+        'set-interface',
         'descriptor-panel',
         'console-panel',
         'console',
@@ -738,6 +808,10 @@ void main() {
               .toList();
       final initial = geometry();
       final structure = sections();
+      expect(
+        Theme.of(tester.element(find.byKey(const Key('open')))).platform,
+        TargetPlatform.android,
+      );
       final console = tester
           .widget<ListView>(find.byKey(const Key('console')))
           .controller!;
@@ -771,7 +845,8 @@ void main() {
       );
       expect(find.text('Log'), findsOneWidget);
       expect(find.text('Diagnostics (oldest first)'), findsNothing);
-      expect(find.text('File descriptor: '), findsOneWidget);
+      expect(find.text(fdPlaceholder), findsOneWidget);
+      expect(find.text('Serial number: —'), findsOneWidget);
       expect(find.text('Raw descriptors: '), findsOneWidget);
       expect(find.text('Descriptors: —'), findsOneWidget);
       for (final key in [
@@ -781,6 +856,7 @@ void main() {
         'read',
         'claim',
         'release',
+        'set-interface',
       ]) {
         expect(enabled(tester, key), isFalse);
       }
@@ -795,10 +871,12 @@ void main() {
       await select(tester, 'A');
       expectStable();
       expect(descriptors.position.maxScrollExtent, greaterThan(0));
-      expect(enabled(tester, 'permission'), isTrue);
-      manager.requestResult = true;
-      await press(tester, 'permission');
-      expectStable();
+      expect(enabled(tester, 'permission'), !windows);
+      if (!windows) {
+        manager.requestResult = true;
+        await press(tester, 'permission');
+        expectStable();
+      }
       connection.onRawDescriptors = () async =>
           Uint8List.fromList(List.generate(512, (i) => i % 256));
       await press(tester, 'open');
@@ -818,7 +896,7 @@ void main() {
       expectStable();
       await press(tester, 'close');
       expectStable();
-      expect(find.text('File descriptor: '), findsOneWidget);
+      expect(find.text(fdPlaceholder), findsOneWidget);
       expect(find.text('Raw descriptors: '), findsOneWidget);
       manager.devices.remove('A');
       manager.detached.add(first);
@@ -831,6 +909,10 @@ void main() {
       await press(tester, 'refresh');
       expectStable();
     },
+    variant: TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.windows,
+    }),
   );
 
   testWidgets(
@@ -957,14 +1039,25 @@ void main() {
       expect(logColor('Open: connected'), const Color(0xFF45D483));
       await press(tester, 'read');
       expect(
-        logColor('Read connection: fd=42, raw=3'),
+        logColor('Read connection: fd=42, raw=3, serial=Fixture serial'),
         const Color(0xFF45D483),
       );
       connection.onFileDescriptor = () async => -1;
       await press(tester, 'read');
       expect(
-        logColor('Read connection: fd=-1, raw=3'),
+        logColor('Read connection: fd=-1, raw=3, serial=Fixture serial'),
         const Color(0xFFF6BE55),
+      );
+      connection.onFileDescriptor = null;
+      connection.onSerial = () async => throw StateError('serial unavailable');
+      await press(tester, 'read');
+      expect(find.text('File descriptor: 42'), findsOneWidget);
+      expect(find.textContaining('Raw descriptors: 3 bytes'), findsOneWidget);
+      expect(
+        logColor(
+          'Read connection: fd=42, raw=3, serial=Error: Bad state: serial unavailable',
+        ),
+        const Color(0xFFFF7070),
       );
 
       await selectInterface(tester, 0);
@@ -1354,6 +1447,7 @@ class FakeManager extends UsbManager {
 
   /// Observable side effects: initial discovery must not imply request or open.
   int scans = 0;
+  int checks = 0;
   int requests = 0;
   int opens = 0;
 
@@ -1368,9 +1462,12 @@ class FakeManager extends UsbManager {
   }
 
   @override
-  Future<bool> hasPermission(UsbDevice device) =>
-      onCheck?.call(device) ??
-      Future.value(permissions[device.getDeviceName()] ?? false);
+  Future<bool> hasPermission(UsbDevice device) {
+    checks++;
+    return onCheck?.call(device) ??
+        Future.value(permissions[device.getDeviceName()] ?? false);
+  }
+
   @override
   Future<bool> requestPermission(UsbDevice device) async {
     requests++;
@@ -1401,6 +1498,8 @@ class FakeConnection implements UsbDeviceConnection {
   Future<bool> Function()? onClaim;
   Future<bool> Function()? onRelease;
   Future<int> Function()? onFileDescriptor;
+  Future<String?> Function()? onSerial;
+  Future<bool> Function()? onSetInterface;
 
   /// Supplies long panel contents without invoking USB transport or JNI.
   Future<Uint8List?> Function()? onRawDescriptors;
@@ -1433,6 +1532,10 @@ class FakeConnection implements UsbDeviceConnection {
   }
 
   @override
+  Future<String?> getSerial() =>
+      onSerial?.call() ?? Future.value('Fixture serial');
+
+  @override
   Future<bool> claimInterface(UsbInterface intf, {bool force = false}) {
     claims++;
     lastInterface = intf;
@@ -1448,6 +1551,12 @@ class FakeConnection implements UsbDeviceConnection {
   }
 
   @override
+  Future<bool> setInterface(UsbInterface intf) async {
+    lastInterface = intf;
+    return onSetInterface?.call() ?? true;
+  }
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => throw UnsupportedError(
     'Unexpected connection call: ${invocation.memberName}',
   );
@@ -1459,6 +1568,7 @@ class FakeDevice implements UsbDevice {
   final String name;
 
   bool invalidated = false;
+  bool winUsbSupported = false;
 
   /// Independent optional-string failure, leaving VID/PID readable.
   bool productError = false;
@@ -1470,6 +1580,8 @@ class FakeDevice implements UsbDevice {
   final interfaces = [FakeInterface(0), FakeInterface(1)];
   @override
   String getDeviceName() => name;
+  @override
+  bool isWinUsbSupported() => winUsbSupported;
   @override
   int getVendorId() => 0x1111;
   @override

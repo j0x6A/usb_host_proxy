@@ -2696,6 +2696,60 @@ extension UsbHostProxy$Session$$Methods on UsbHostProxy$Session {
     ).check();
   }
 
+  static final _id_requestPermissionWithPendingIntent = UsbHostProxy$Session
+      ._class
+      .instanceMethodId(
+        r'requestPermissionWithPendingIntent',
+        r'(Ldev/jx6A78/usb_host_proxy/UsbHostProxy$Device;Ljava/lang/Object;Ldev/jx6A78/usb_host_proxy/UsbHostProxy$Completion;)V',
+      );
+
+  static final _requestPermissionWithPendingIntent =
+      jni$_.ProtectedJniExtensions.lookup<
+            jni$_.NativeFunction<
+              jni$_.JThrowablePtr Function(
+                jni$_.Pointer<jni$_.Void>,
+                jni$_.JMethodIDPtr,
+                jni$_.VarArgs<
+                  (
+                    jni$_.Pointer<jni$_.Void>,
+                    jni$_.Pointer<jni$_.Void>,
+                    jni$_.Pointer<jni$_.Void>,
+                  )
+                >,
+              )
+            >
+          >('globalEnv_CallVoidMethod')
+          .asFunction<
+            jni$_.JThrowablePtr Function(
+              jni$_.Pointer<jni$_.Void>,
+              jni$_.JMethodIDPtr,
+              jni$_.Pointer<jni$_.Void>,
+              jni$_.Pointer<jni$_.Void>,
+              jni$_.Pointer<jni$_.Void>,
+            )
+          >();
+
+  /// from: `public void requestPermissionWithPendingIntent(dev.jx6A78.usb_host_proxy.UsbHostProxy$Device device, java.lang.Object pendingIntent, dev.jx6A78.usb_host_proxy.UsbHostProxy$Completion completion)`
+  ///
+  /// Reports submission only. Android delivers the reply to the caller's intent.
+  void requestPermissionWithPendingIntent(
+    UsbHostProxy$Device? device,
+    jni$_.JObject? pendingIntent,
+    UsbHostProxy$Completion? completion,
+  ) {
+    final _$$selfRef = reference;
+    final _$device = device?.reference ?? jni$_.jNullReference;
+    final _$pendingIntent = pendingIntent?.reference ?? jni$_.jNullReference;
+    final _$completion = completion?.reference ?? jni$_.jNullReference;
+    _requestPermissionWithPendingIntent(
+      _$$selfRef.pointer,
+      _id_requestPermissionWithPendingIntent.pointer,
+      _$device.pointer,
+      _$pendingIntent.pointer,
+      _$completion.pointer,
+    ).check();
+  }
+
   static final _id_open = UsbHostProxy$Session._class.instanceMethodId(
     r'open',
     r'(Ldev/jx6A78/usb_host_proxy/UsbHostProxy$Device;Ldev/jx6A78/usb_host_proxy/UsbHostProxy$Completion;)V',
@@ -2765,6 +2819,37 @@ extension type UsbHostProxy$Endpoint._(jni$_.JObject _$this)
 }
 
 extension UsbHostProxy$Endpoint$$Methods on UsbHostProxy$Endpoint {
+  static final _id_toString$1 = UsbHostProxy$Endpoint._class.instanceMethodId(
+    r'toString',
+    r'()Ljava/lang/String;',
+  );
+
+  static final _toString$1 =
+      jni$_.ProtectedJniExtensions.lookup<
+            jni$_.NativeFunction<
+              jni$_.JniResult Function(
+                jni$_.Pointer<jni$_.Void>,
+                jni$_.JMethodIDPtr,
+              )
+            >
+          >('globalEnv_CallObjectMethod')
+          .asFunction<
+            jni$_.JniResult Function(
+              jni$_.Pointer<jni$_.Void>,
+              jni$_.JMethodIDPtr,
+            )
+          >();
+
+  /// from: `public java.lang.String toString()`
+  /// The returned object must be released after use, by calling the [release] method.
+  jni$_.JString? toString$1() {
+    final _$$selfRef = reference;
+    return _toString$1(
+      _$$selfRef.pointer,
+      _id_toString$1.pointer,
+    ).object<jni$_.JString?>();
+  }
+
   static final _id_get$address = UsbHostProxy$Endpoint._class.instanceMethodId(
     r'getAddress',
     r'()I',
@@ -2984,6 +3069,37 @@ extension type UsbHostProxy$Interface._(jni$_.JObject _$this)
 }
 
 extension UsbHostProxy$Interface$$Methods on UsbHostProxy$Interface {
+  static final _id_toString$1 = UsbHostProxy$Interface._class.instanceMethodId(
+    r'toString',
+    r'()Ljava/lang/String;',
+  );
+
+  static final _toString$1 =
+      jni$_.ProtectedJniExtensions.lookup<
+            jni$_.NativeFunction<
+              jni$_.JniResult Function(
+                jni$_.Pointer<jni$_.Void>,
+                jni$_.JMethodIDPtr,
+              )
+            >
+          >('globalEnv_CallObjectMethod')
+          .asFunction<
+            jni$_.JniResult Function(
+              jni$_.Pointer<jni$_.Void>,
+              jni$_.JMethodIDPtr,
+            )
+          >();
+
+  /// from: `public java.lang.String toString()`
+  /// The returned object must be released after use, by calling the [release] method.
+  jni$_.JString? toString$1() {
+    final _$$selfRef = reference;
+    return _toString$1(
+      _$$selfRef.pointer,
+      _id_toString$1.pointer,
+    ).object<jni$_.JString?>();
+  }
+
   static final _id_get$id = UsbHostProxy$Interface._class.instanceMethodId(
     r'getId',
     r'()I',
@@ -3242,6 +3358,35 @@ extension type UsbHostProxy$Configuration._(jni$_.JObject _$this)
 }
 
 extension UsbHostProxy$Configuration$$Methods on UsbHostProxy$Configuration {
+  static final _id_toString$1 = UsbHostProxy$Configuration._class
+      .instanceMethodId(r'toString', r'()Ljava/lang/String;');
+
+  static final _toString$1 =
+      jni$_.ProtectedJniExtensions.lookup<
+            jni$_.NativeFunction<
+              jni$_.JniResult Function(
+                jni$_.Pointer<jni$_.Void>,
+                jni$_.JMethodIDPtr,
+              )
+            >
+          >('globalEnv_CallObjectMethod')
+          .asFunction<
+            jni$_.JniResult Function(
+              jni$_.Pointer<jni$_.Void>,
+              jni$_.JMethodIDPtr,
+            )
+          >();
+
+  /// from: `public java.lang.String toString()`
+  /// The returned object must be released after use, by calling the [release] method.
+  jni$_.JString? toString$1() {
+    final _$$selfRef = reference;
+    return _toString$1(
+      _$$selfRef.pointer,
+      _id_toString$1.pointer,
+    ).object<jni$_.JString?>();
+  }
+
   static final _id_get$id = UsbHostProxy$Configuration._class.instanceMethodId(
     r'getId',
     r'()I',
@@ -3561,6 +3706,37 @@ extension UsbHostProxy$Device$$Methods on UsbHostProxy$Device {
   core$_.int hashCode$1() {
     final _$$selfRef = reference;
     return _hashCode$1(_$$selfRef.pointer, _id_hashCode$1.pointer).integer;
+  }
+
+  static final _id_toString$1 = UsbHostProxy$Device._class.instanceMethodId(
+    r'toString',
+    r'()Ljava/lang/String;',
+  );
+
+  static final _toString$1 =
+      jni$_.ProtectedJniExtensions.lookup<
+            jni$_.NativeFunction<
+              jni$_.JniResult Function(
+                jni$_.Pointer<jni$_.Void>,
+                jni$_.JMethodIDPtr,
+              )
+            >
+          >('globalEnv_CallObjectMethod')
+          .asFunction<
+            jni$_.JniResult Function(
+              jni$_.Pointer<jni$_.Void>,
+              jni$_.JMethodIDPtr,
+            )
+          >();
+
+  /// from: `public java.lang.String toString()`
+  /// The returned object must be released after use, by calling the [release] method.
+  jni$_.JString? toString$1() {
+    final _$$selfRef = reference;
+    return _toString$1(
+      _$$selfRef.pointer,
+      _id_toString$1.pointer,
+    ).object<jni$_.JString?>();
   }
 
   static final _id_get$deviceId = UsbHostProxy$Device._class.instanceMethodId(
@@ -4158,7 +4334,7 @@ extension UsbHostProxy$Events$$Methods on UsbHostProxy$Events {
 
   /// from: `public abstract void detached(dev.jx6A78.usb_host_proxy.UsbHostProxy$Device device)`
   ///
-  /// Reports a removed name after cancelling pending access and scheduling close.
+  /// Reports a removed name after invalidation and scheduling close.
   void detached(UsbHostProxy$Device? device) {
     final _$$selfRef = reference;
     final _$device = device?.reference ?? jni$_.jNullReference;

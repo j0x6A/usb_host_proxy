@@ -1,11 +1,13 @@
 import 'usb_endpoint.dart';
 
-/// Android USB interface API, excluding Parcelable serialization.
+/// USB interface descriptor.
 ///
 /// Each descriptor represents one interface/alternate-setting combination.
 /// Reading it neither claims the interface nor selects that alternate setting.
-/// Android views share their device's lifetime. After observed removal or session
-/// termination, Java clears the underlying descriptor and reads fail with [StateError].
+/// Android views share their device's lifetime and Java clears the descriptor on
+/// invalidation. Windows views refer to the cached descriptor snapshot for the
+/// current attachment. After observed removal or session termination, reads fail
+/// with [StateError].
 abstract class UsbInterface {
   /// Returns bAlternateSetting.
   int getAlternateSetting();

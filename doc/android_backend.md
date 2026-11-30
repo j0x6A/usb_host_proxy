@@ -52,7 +52,7 @@ initialization/validation failures through their returned futures.
 | `Lifetime` | Immutable Android name/hash, an active flag and weak descriptor-holder registrations. | Ends before removal notification; it retains no USB descriptor after invalidation. |
 | `Configuration`, `Interface`, `Endpoint` | A Java-owned reference to the original Android descriptor, sharing the device lifetime. | Removal/session end clears the reference, even if Dart retains the view. |
 | `Connection` | One native connection; its name matches detach cleanup. | Close/detach/session end permanently blocks new native access. |
-| `Permission` | The supplied device view, a `PendingIntent` and one pending `Call`. | A reply, submission error, detach or session end cancels the `PendingIntent` and settles the call. |
+| `Permission` | The supplied device view, a plugin-created `PendingIntent` and one pending `Call`. | A reply, submission error, detach or session end cancels that `PendingIntent` and settles the call. |
 | `Call` | A callback that a worker or cleanup may finish, at most once. | The callback is cleared before delivery, so late workers cannot deliver again. |
 
 There is no private device identifier. The `devices` map keeps the latest
@@ -73,9 +73,9 @@ list and attach handling makes no device visible.
 
 ## Permission replies and open attempts
 
-Each call submits a separate request to Android, even when another request for
-the device is pending or the app already has access. Each request has its own
-request code, `PendingIntent` and callback. The session-specific action and
+Each `requestPermission()` call submits a separate request to Android, even when
+another request for the device is pending or the app already has access. Each
+request has its own request code, `PendingIntent` and callback. The session-specific action and
 request code route a reply to its caller regardless of reply order. For a
 matching reply with the expected device name and an active lifetime, the
 callback returns Android's `EXTRA_PERMISSION_GRANTED` decision.
@@ -84,6 +84,12 @@ A pending request cancelled by detach resolves false. Starting another request
 with an invalidated view fails with `StateError`. A decision already completed
 by Java keeps its result even if Dart receives it after removal. Use
 `hasPermission()` to query current access on a valid device view.
+
+`requestPermissionWithPendingIntent()` passes a caller-owned `PendingIntent`
+unchanged to Android. The existing worker checks device validity before
+submission and settles the future when the framework call returns. Android
+delivers the decision to the caller's intent. That intent stays outside the
+plugin's permission-reply registry and cancellation.
 
 `Call.openingName` is set for a pending open. Detach clears it under the session
 monitor, cancelling that attempt. All saved views of the removed device are also
@@ -239,8 +245,10 @@ view created from such a late result registers no descriptor if its lifetime has
 ended. Saved views therefore cannot revive a disconnected device.
 
 The retained JNI references may stay until Dart GC. After Java cleanup they point
-to inert views: only the device's name, equality and hash remain usable; other
+to inert views. The device's name, equality and hash remain usable. Descriptor
 getters fail through Java `IllegalStateException` translated to `StateError`.
+`toString()` uses the framework representation while the descriptor is live
+and an unavailable summary after invalidation.
 Native connection close is owned by Java and is independent of JNI finalization.
 The Dart adapter forwards explicit public `close()` calls and awaits Java's
 completion callback. Java initiates cleanup on detach and session disposal.

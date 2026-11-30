@@ -165,6 +165,12 @@ public final class UsbHostProxy {
                 return value;
             }
         }
+
+        String describe(String unavailable) {
+            T descriptor;
+            synchronized (owner) { descriptor = value; }
+            return descriptor == null ? unavailable : descriptor.toString();
+        }
     }
 
     /** Framework view whose native reference ends with the observed device presence. */
@@ -193,6 +199,9 @@ public final class UsbHostProxy {
             return other instanceof Device && lifetime.name.equals(((Device) other).lifetime.name);
         }
         @Override public int hashCode() { return lifetime.deviceHash; }
+        @Override public String toString() {
+            return nativeDescriptor.describe("UsbDevice(name=" + lifetime.name + ", unavailable)");
+        }
 
         public int getDeviceId() { return descriptor().getDeviceId(); }
         public int getDeviceClass() { return descriptor().getDeviceClass(); }
@@ -228,6 +237,9 @@ public final class UsbHostProxy {
             nativeDescriptor = new Descriptor<>(owner, lifetime, configuration);
         }
         UsbConfiguration descriptor() { return nativeDescriptor.get(); }
+        @Override public String toString() {
+            return nativeDescriptor.describe("UsbConfiguration(unavailable)");
+        }
         public int getId() { return descriptor().getId(); }
         public String getName() { return descriptor().getName(); }
         public int getMaxPower() { return descriptor().getMaxPower(); }
@@ -246,6 +258,9 @@ public final class UsbHostProxy {
             nativeDescriptor = new Descriptor<>(owner, lifetime, intf);
         }
         UsbInterface descriptor() { return nativeDescriptor.get(); }
+        @Override public String toString() {
+            return nativeDescriptor.describe("UsbInterface(unavailable)");
+        }
         public int getId() { return descriptor().getId(); }
         public int getAlternateSetting() { return descriptor().getAlternateSetting(); }
         public String getName() { return descriptor().getName(); }
@@ -265,6 +280,9 @@ public final class UsbHostProxy {
             nativeDescriptor = new Descriptor<>(owner, lifetime, endpoint);
         }
         UsbEndpoint descriptor() { return nativeDescriptor.get(); }
+        @Override public String toString() {
+            return nativeDescriptor.describe("UsbEndpoint(unavailable)");
+        }
         public int getAddress() { return descriptor().getAddress(); }
         public int getAttributes() { return descriptor().getAttributes(); }
         public int getDirection() { return descriptor().getDirection(); }
@@ -486,6 +504,23 @@ public final class UsbHostProxy {
             } catch (Throwable error) {
                 call.finish(null, error);
             }
+        }
+
+        /** Reports submission only. Android delivers the reply to the caller's intent. */
+        public void requestPermissionWithPendingIntent(Device device, Object pendingIntent,
+                                                       Completion completion) {
+            if (!(pendingIntent instanceof PendingIntent intent)) {
+                throw new IllegalArgumentException("Expected an Android PendingIntent");
+            }
+            work(completion, () -> {
+                UsbDevice descriptor;
+                synchronized (Session.this) {
+                    checkDevice(device);
+                    descriptor = device.descriptor();
+                }
+                manager.requestPermission(descriptor, intent);
+                return null;
+            });
         }
 
         /**

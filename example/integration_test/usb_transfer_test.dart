@@ -79,6 +79,86 @@ void main() {
     });
   });
 
+  testWidgets('descriptor indexes and IDs fit the Android JNI argument', (
+    _,
+  ) async {
+    final device = (await manager.getDeviceList()).values.single;
+    final configuration = device.getConfiguration(0);
+    final intf = configuration.getInterface(0);
+    expect(device.toString(), 'framework USB device');
+
+    const oversized = 0x100000000;
+    expect(() => device.getConfiguration(oversized), throwsRangeError);
+    expect(() => device.getInterface(oversized), throwsRangeError);
+    expect(() => configuration.getInterface(oversized), throwsRangeError);
+    expect(() => intf.getEndpoint(oversized), throwsRangeError);
+    await expectLater(
+      UsbDevice.getDeviceNameFromId(oversized),
+      throwsRangeError,
+    );
+  });
+
+  testWidgets('permission submission and WinUSB options on Android', (
+    _,
+  ) async {
+    final device = (await manager.getDeviceList()).values.single;
+    final intf = device.getInterface(0);
+    final unsupported = throwsA(
+      isA<UnsupportedError>().having(
+        (error) => error.message,
+        'message',
+        'Unsupported feature under Android',
+      ),
+    );
+    final intent = fixture
+        .staticMethodId('permissionIntent', '()Landroid/app/PendingIntent;')
+        .call(fixture, JObject.type, []);
+    addTearDown(intent.release);
+    await manager.requestPermissionWithPendingIntent(device, intent);
+    await expectLater(
+      manager.requestPermissionWithPendingIntent(device, fixture),
+      throwsArgumentError,
+    );
+    expect(device.getSpeed, unsupported);
+    await expectLater(
+      connection.controlTransfer(
+        0x40,
+        3,
+        0x1234,
+        0x4321,
+        null,
+        winUsbInterface: intf,
+      ),
+      unsupported,
+    );
+    await expectLater(connection.getCurrentAlternateSetting(intf), unsupported);
+    await expectLater(
+      connection.getDescriptor(intf, 1, 0, length: 18),
+      unsupported,
+    );
+    await expectLater(
+      connection.getPowerPolicy(intf, UsbConstants.AUTO_SUSPEND),
+      unsupported,
+    );
+    await expectLater(
+      connection.setPowerPolicy(intf, UsbConstants.AUTO_SUSPEND, Uint8List(1)),
+      unsupported,
+    );
+    await expectLater(
+      connection.getPipePolicy(intf, null, UsbConstants.PIPE_TRANSFER_TIMEOUT),
+      unsupported,
+    );
+    await expectLater(
+      connection.setPipePolicy(
+        intf,
+        null,
+        UsbConstants.PIPE_TRANSFER_TIMEOUT,
+        Uint8List(4),
+      ),
+      unsupported,
+    );
+  });
+
   testWidgets('bulk and control copy only the received prefix of a view', (
     _,
   ) async {

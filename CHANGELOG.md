@@ -1,4 +1,33 @@
-## Unreleased
+## 0.5.0
+
+- Add a Windows x64 backend for USB discovery, attach/detach events, descriptor
+  access, serial numbers and independent logical connections. Discovery works
+  regardless of the function driver. Synchronous getters use cached descriptors.
+  Enumeration and asynchronous reads of serial numbers or raw descriptors can
+  retry missing descriptor data.
+- Open WinUSB functions on interface claim. Share function handles across claims
+  within a connection, close them on the last release and support alternate
+  setting selection on a claimed interface.
+- Run blocking Windows operations on the shared Windows thread pool. Invalidate
+  detached devices and their descriptor views, and clean up native connections
+  on detach or session shutdown.
+- Add `requestPermissionWithPendingIntent()` on Android. The caller supplies the
+  reply intent and Android delivers the permission result to it.
+- Add `UsbDevice.getSpeed()` on Windows and the corresponding speed constants.
+  The hub reports the operating speed without a WinUSB claim.
+- Declare WinUSB alternate-setting queries, descriptor reads and power policies,
+  add power policy constants and add the optional `winUsbInterface` selector to
+  `controlTransfer()`. Windows transfers, queued requests and the WinUSB
+  connection extensions still throw `UnsupportedError`.
+- Allow a null endpoint in `getPipePolicy()` and `setPipePolicy()` to denote the
+  default control pipe (EP0). These methods remain unsupported on both platforms.
+- Add descriptor debug strings and reject out-of-range Android descriptor
+  indexes and device IDs before JNI integer conversion.
+- Use the same diagnostic screen on Android and Windows, with unsupported
+  controls kept visible. Add Windows descriptor and session tests and a Flutter
+  integration smoke test.
+
+## 0.4.0
 
 - Add Android bulk and interrupt requests via `UsbRequest` and
   `UsbDeviceConnection.requestWait()`, with per-submission results and cleanup
@@ -50,8 +79,8 @@
   Activity recreation.
 - Provide an Android API 28+ diagnostic example. Cover Android lifecycle and
   operation contracts with Robolectric and diagnostic UI behavior with Flutter.
-- Reserve public API declarations for USB requests and Windows pipe operations;
-  USB request transport implementation is added in Unreleased.
+- Reserve public API declarations for USB requests and Windows pipe operations.
+  USB request transport is implemented in 0.4.0.
 
 ## 0.1.0
 

@@ -322,6 +322,14 @@ public class UsbHostProxyTest {
         UsbHostProxy.Endpoint flattenedEndpoint = flattened.getEndpoint(0);
         String name = device.getDeviceName();
         int hash = device.hashCode();
+        when(usb.toString()).thenReturn("framework device");
+        when(configuration.toString()).thenReturn("framework configuration");
+        when(intf.toString()).thenReturn("framework interface");
+        when(endpoint.toString()).thenReturn("framework endpoint");
+        assertEquals("framework device", device.toString());
+        assertEquals("framework configuration", c.toString());
+        assertEquals("framework interface", i.toString());
+        assertEquals("framework endpoint", e.toString());
         detachDevice(); // No Dart or Java event subscriber is required for cleanup.
         for (Object view : new Object[] {device, c, i, flattened, e, flattenedEndpoint}) {
             assertNull(storedDescriptor(view));
@@ -344,6 +352,10 @@ public class UsbHostProxyTest {
         for (Runnable read : reads) assertThrows(IllegalStateException.class, read::run);
         assertEquals(name, device.getDeviceName());
         assertEquals(hash, device.hashCode());
+        assertEquals("UsbDevice(name=" + name + ", unavailable)", device.toString());
+        assertEquals("UsbConfiguration(unavailable)", c.toString());
+        assertEquals("UsbInterface(unavailable)", i.toString());
+        assertEquals("UsbEndpoint(unavailable)", e.toString());
         verifyNoInteractions(usb, configuration, intf, endpoint);
         sameNameDevice();
         UsbHostProxy.Device current = session.deviceList()[0];
@@ -805,6 +817,33 @@ public class UsbHostProxyTest {
         PendingIntent intent = requests.poll(10, TimeUnit.SECONDS);
         assertNotNull("Permission request did not reach Android", intent);
         return intent;
+    }
+
+    @Test public void callerPermissionIntentIsForwardedAndRemainsCallerOwned() throws Exception {
+        PendingIntent intent = PendingIntent.getBroadcast(context, 0,
+                new Intent("dev.jx6A78.usb_host_proxy.TEST_PERMISSION").setPackage(context.getPackageName()),
+                PendingIntent.FLAG_IMMUTABLE);
+        try {
+            assertThrows(IllegalArgumentException.class,
+                    () -> session.requestPermissionWithPendingIntent(device, new Object(), new Result()));
+            Result submitted = new Result();
+            session.requestPermissionWithPendingIntent(device, intent, submitted);
+            assertNull(submitted.await().error);
+            assertNull(submitted.value);
+            assertEquals(1, submitted.completions);
+
+            detachDevice();
+            Result detached = new Result();
+            session.requestPermissionWithPendingIntent(device, intent, detached);
+            assertTrue(detached.await().error instanceof IllegalStateException);
+            verify(manager).requestPermission(same(usb), same(intent));
+            verify(manager, times(1)).requestPermission(any(UsbDevice.class), any(PendingIntent.class));
+
+            UsbHostProxy.detach(42);
+            intent.send();
+        } finally {
+            intent.cancel();
+        }
     }
 
     @Test public void sameDevicePermissionRequestsCompleteIndependentlyInReplyOrder() throws Exception {

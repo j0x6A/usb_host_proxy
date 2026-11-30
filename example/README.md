@@ -1,10 +1,45 @@
 # usb_host_proxy_example
 
-Manual USB Host diagnostics for a physical Android device running API 28
-(Android 9) or later with USB Host/OTG support.
-Application ID: `dev.jx6A78.usb_host_proxy`. The diagnostic screen covers USB
-management. The separate Android integration suite exercises bulk and control
-transfers through the library.
+Manual USB host diagnostics for Android and Windows x64. Both platforms use the
+same screen for discovery, descriptors, connection information and interface
+management.
+
+## Windows x64
+
+From `example/`, with Flutter and the Visual Studio Desktop development with C++
+workload installed, run the Windows launcher.
+
+```powershell
+flutter pub get
+flutter run -d windows
+```
+
+1. Select a listed device to inspect the full descriptor tree and see whether
+   Windows has bound WinUSB to the device or any of its functions.
+2. Select **Open** to create a logical connection. **Read connection** displays
+   the serial, if available, and the raw descriptor bytes.
+3. Select an interface descriptor and click **Claim**. Windows decides whether
+   the corresponding WinUSB function is available. Claim the interface before
+   clicking **Set Interface** to select the chosen alternate setting.
+4. Click **Release** or **Close** to release the native resources you own.
+   Attach and detach events refresh the list and appear in the log.
+
+Run the Windows integration smoke test from `example/`.
+
+```powershell
+flutter test --no-pub -d windows integration_test/usb_windows_test.dart
+```
+
+The smoke test runs discovery and, when a device is present, reads its metadata
+and opens and closes two logical connections. WinUSB claim, alternate-setting
+selection and physical detach require separate hardware verification.
+
+## Android
+
+Use a physical device running API 28 (Android 9) or later with USB Host/OTG
+support.
+Application ID: `dev.jx6A78.usb_host_proxy`. The separate Android integration
+suite exercises bulk and control transfers through the library.
 
 `minSdk` is explicitly 28; `compileSdk` and `targetSdk` follow the installed
 Flutter SDK through the app's Gradle configuration. This example does not impose
@@ -21,16 +56,10 @@ flutter run
 ```
 
 Start the installed app from its launcher icon or Android's USB app chooser.
-The app enumerates automatically, but both selectors start at **None**. It requests
-permission only when you press **Request Permission**. Open, Close, Claim and
-Release also require an explicit click; Android's USB chooser may grant access
-separately, as described below.
-
-Use this screen to inspect descriptors, permissions, connection information and
-Claim/Release results. It has no transfer controls and no controls for setting
-configurations/alternate settings, reading serial numbers or converting names/IDs.
-Those management/information methods remain available in the library; see the
-[API overview and verification limits](../README.md).
+The app enumerates automatically, and both selectors start at **None**. Open,
+Close, Claim, Release and Set Interface require an explicit action. The app
+requests permission only when you press **Request Permission**. Android's USB
+chooser may grant access separately.
 
 ## USB launch and defaults
 
@@ -52,33 +81,31 @@ deduplication/lifecycle handling. Neither selects a device or interface in the U
 
 ## Manual workflow
 
-1. Connect supported USB hardware. Discovery runs at startup and after attach/
-   detach events; **Refresh devices** also enumerates and rechecks permission for
-   the selected attachment when no operation is pending.
+1. Connect supported USB hardware. Discovery runs at startup, after attach and
+   detach events, and when you press **Refresh devices**. On Android, refresh
+   also rechecks the selected device's permission when no operation is pending.
 2. Both dropdowns initially select **None**. Select a device to see its name,
    VID/PID, product/manufacturer and descriptor tree: configurations, interface
-   alternate settings and endpoints. The tree is descriptive; the app does not
-   select configurations or alternate settings.
+   alternate settings and endpoints. The tree displays descriptors. The WinUSB
+   binding field is available on Windows.
    Attach never selects a device. Device **None** clears selection and closes
    the previous connection through the public API. The interface remains None
    after device selection and Open; choose it explicitly before Claim/Release.
-3. Read the permission status. **Request Permission** is the only app action that
-   explicitly requests a USB permission decision; enumeration/selection never does.
-   False means no access was obtained; the API does not distinguish refusal from detach.
-4. **Open** requires a selected, authorized device. **Read FD / raw descriptors**
-   reads connection information without issuing an extra control transfer.
-   The displayed FD is borrowed. Cleanup can close it before native code uses
-   it. See the [FD ownership and queue rules](../lib/src/usb_device_connection.dart).
-   Raw bytes are shown as hex (at most 256 displayed bytes, with total length).
-5. Choose an interface descriptor and use **Claim** / **Release**. **Force claim**
-   defaults OFF and is passed unchanged; ON does not guarantee success. Selecting
-   another interface or interface None neither releases nor selects alternate
-   settings. Both buttons are available whenever a connection is open, an
-   interface is selected and no UI operation/cleanup is pending. Every click calls
-   the plugin, including repeated Claim and Release without prior Claim. The
-   console displays native true/false or an exception; neither the UI nor the
-   library records ownership history or infers claim state from earlier results.
-   Android/kernel decide what each call can do. An exception is never shown as false.
+3. On Android, read the permission status and use **Request Permission** to
+   request a system decision. A false result can mean refusal or detach.
+   Windows displays permission as **Unsupported** and disables the button.
+4. **Open** requires a selected device. Android also requires authorization.
+   **Read connection** reads the serial number and raw descriptors on both
+   platforms, plus the borrowed file descriptor on Android. Cleanup can close
+   the file descriptor before native code uses it. Raw bytes are shown as hex
+   with their total length and up to 256 displayed bytes.
+   [FD ownership and queue rules](../lib/src/usb_device_connection.dart)
+5. With a connection open, select an interface descriptor and use **Claim**,
+   **Release**, or **Set Interface**. Selecting a descriptor only chooses which
+   interface and alternate setting to pass to an explicit action. Windows
+   requires a successful claim before **Set Interface**. **Force claim** is an
+   Android option and defaults OFF. The console displays the result of each
+   call, including repeated claims, releases and native exceptions.
 6. **Close** closes the native connection. Buttons that require a device,
    interface, permission or idle screen are disabled until those conditions hold. The log
    retains operation results, events and failures until Clear or screen disposal.
@@ -87,11 +114,12 @@ deduplication/lifecycle handling. Neither selects a device or interface in the U
 
 ## Fixed screen layout
 
-All sections and controls remain in the layout, including when discovery is
-empty or the selected device is detached. USB state changes only displayed
-values and enabled callbacks. Status/error rows reserve 24 logical pixels each;
-long text is ellipsized and its tooltip exposes the complete value. Unavailable
-values use placeholders, while FD/raw values are blank until read.
+Both platforms use the same Material theme, layout, control labels and order.
+All sections remain visible as USB state changes. Android displays the WinUSB
+binding as **Unsupported**. Windows displays permission, file descriptor and
+force claim as **Unsupported** and disables the unavailable actions. Status
+rows reserve 24 logical pixels each, with a tooltip for long values or errors.
+Supported file descriptor and raw values are blank until read.
 
 Raw descriptors have an 80-pixel panel and the descriptor tree a 300-pixel panel
 above the interface controls. Each panel scrolls independently. Their contents,
@@ -105,9 +133,8 @@ the outer list destroys and recreates offscreen panels with unchanged data.
 The raw text's internal scroll has a separate key so it cannot overwrite the
 raw panel's saved offset. Shorter contents can still clamp the restored position.
 
-Interface descriptor failures leave the selector, Force and Claim/Release
-controls in place but disable unsafe callbacks. This affects presentation only,
-not USB ownership, permission or operation policy.
+Interface descriptor failures leave the selector, Force claim, Claim, Release and
+Set Interface controls visible and disable their callbacks.
 
 The console is oldest-first on a dark background with monospace text. Colors
 come from an explicit message category, never from matching words in its text:
@@ -121,8 +148,8 @@ come from an explicit message category, never from matching words in its text:
 | Ordinary information | Gray | `0xFFAAAAAA` |
 
 Both USB events always use cyan. A null Open result, invalid file descriptor or
-null raw-descriptor result uses amber; readable connection metadata uses green.
-These colors describe the returned operation result, not cached interface ownership.
+null raw-descriptor result uses amber. A serial read error is shown in red and
+keeps the successful file descriptor and raw descriptor values visible.
 
 The console is 330 logical pixels high and scrolls independently of the page.
 Every appended message scrolls it to the end after layout, even if the user was
@@ -148,15 +175,12 @@ observing its detach/absence, or disposing the screen clears its UI ownership
 and attempts native close. Late open results are closed, never adopted by a new
 selection. Selection, discovery and permission-check versions discard obsolete
 results; original public device/interface references are passed to the plugin.
-Names are Android list keys. The plugin adds no device UUID. Observed removal
-invalidates saved device/descriptor views and starts connection cleanup. Only
-the old device's name, equality and hash remain usable through its inert Java view;
-reconnecting under the same name does not revive those views. On a matching
-detach or successful refresh, the screen clears its selection if Java reports
-that the selected view is invalid. Refresh checks this even during an active
-USB operation and when the old detach event was skipped. A live selection keeps
-its original view across refresh and delayed detach. A `StateError` during a
-permission check also clears the selection.
+The screen uses device names as list keys and retains the original view for the
+selected attachment. Observed removal invalidates that view. On Windows, detach
+matches the attachment by equality. On Android, the screen uses descriptor
+validity to distinguish an old detach from a live same-name selection. A
+refresh also clears an absent or invalid selection, even during an active
+operation. A `StateError` during an Android permission check clears selection.
 
 One user operation runs at a time; cleanup also blocks new USB operations until
 it finishes. Discovery and device selection remain available. A pending permission
@@ -176,8 +200,8 @@ isolate.
 
 If a refresh fails, the last accepted list remains visible with an explicit error;
 it is not a fresh proof of presence. Successful refresh is not a hardware identity
-comparison. Selecting an interface changes only which original descriptor is
-passed to Claim/Release, not the active configuration or alternate setting.
+comparison. Selecting an interface changes which original descriptor is
+passed to Claim, Release and Set Interface.
 
 ## Reading the example
 

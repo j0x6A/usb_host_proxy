@@ -1,19 +1,21 @@
-/// USB Host device discovery, management, and transfers for Android.
+/// USB host device discovery and management for Android and Windows x64.
 ///
-/// Android operations and device events use JNI. The Windows backend remains
-/// unimplemented.
+/// Android uses JNI for USB host operations, events and transfers. Windows uses
+/// Dart FFI for discovery, descriptors, events and WinUSB interface management.
 ///
 /// Android USB Host classes and protocol constants are represented without
 /// UsbAccessory. Management workers handle opening, serial reads, interface and
 /// configuration changes, and close. Enumeration, permission checks, descriptor
-/// getters and FD/raw reads still call JNI synchronously. Events use streams;
-/// requestPermission returns the decision instead of exposing a PendingIntent.
+/// getters and FD/raw reads still call JNI synchronously. Events use streams.
+/// `requestPermission()` returns the decision. The caller can also submit a
+/// native reply intent with `requestPermissionWithPendingIntent()`.
 ///
 /// Observed device removal invalidates all related descriptor views and starts
-/// connection cleanup. Only a removed device's name, equality and hash remain
-/// available through inert Java views. JNI references to these views may remain
-/// until Dart GC. The manager and event receivers stay active until
-/// the engine session ends, including while the device list is empty.
+/// connection cleanup. A removed device's name, equality and hash remain
+/// available. Descriptor `toString()` uses an unavailable summary. JNI
+/// references to inert views may remain until Dart GC. The manager and event
+/// receivers stay active until the engine session ends, including while the
+/// device list is empty.
 ///
 /// Java overloads share one Dart method with named optional arguments. Static
 /// UsbDevice name/ID conversions use getDeviceIdFromName/getDeviceNameFromId

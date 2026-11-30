@@ -1,14 +1,20 @@
 # usb_host_proxy
 
-A Flutter plugin for discovering and managing Android USB Host devices. It can
-read device information, request permission, open connections and manage USB
-interfaces. Open connections support bulk and control transfers and queued bulk
-or interrupt requests.
+A Flutter plugin for discovering and managing USB host devices on Android and
+Windows x64. Android supports bulk and control transfers and queued bulk or
+interrupt requests. Windows supports discovery, descriptors, device events,
+logical connections and interface claims; data transfers and WinUSB pipe,
+descriptor and policy operations are declared but remain unsupported.
 
 The Android implementation uses Java and JNI. JNI lets Dart call Android classes;
 JNIgen generates the private bindings for those calls. Dart objects retain
 references to Java views of Android USB objects rather than copying descriptor
 fields. Java owns USB validity and cleanup; Dart forwards calls and events.
+
+The Windows implementation uses C++ and Dart FFI. The USB hub APIs provide
+physical discovery and descriptors, SetupAPI and Configuration Manager provide
+device information and attach/detach notifications, and WinUSB manages claimed
+functions. C++ owns USB validity and resource cleanup.
 
 The package is not configured for publication
 to pub.dev (`publish_to: none`). License: [BSD-3-Clause](LICENSE).
@@ -21,7 +27,7 @@ The Android backend implements the following operations.
 | --- | --- |
 | Discover devices | `UsbManager.getDeviceList()` |
 | Read device/configuration/interface/endpoint information | `UsbDevice`, `UsbConfiguration`, `UsbInterface`, `UsbEndpoint` getters |
-| Check/request access | `hasPermission()`, `requestPermission()` |
+| Check/request access | `hasPermission()`, `requestPermission()`, `requestPermissionWithPendingIntent()` |
 | Open/close connections | `openDevice()`, `UsbDeviceConnection.close()` |
 | Manage interfaces and settings | `claimInterface()`, `releaseInterface()`, `setInterface()`, `setConfiguration()` |
 | Transfer data | `UsbDeviceConnection.bulkTransfer()`, `UsbDeviceConnection.controlTransfer()` |
@@ -30,21 +36,54 @@ The Android backend implements the following operations.
 | Read device serial or convert Android names/IDs | `getSerialNumber()`, `getDeviceIdFromName()`, `getDeviceNameFromId()` |
 | Receive device events | `deviceAttached`, `deviceDetached` streams |
 
-This is the implemented scope, not a claim of complete hardware or test coverage.
 Descriptor getters use Android's existing descriptors. Applications can issue
 additional descriptor requests explicitly through `controlTransfer()`.
 
-- On non-Android platforms, `UsbRequest.initialize()`, `queue()` and `cancel()`
-  fail with `UnsupportedError`. Its getters return null, and `setClientData()`
-  and `close()` do nothing.
-- The Windows backend is not implemented. WinUSB methods fail with
-  `UnsupportedError` on Android; other platforms retain their placeholders.
+- On other platforms, `UsbRequest.initialize()`, `queue()` and `cancel()` fail
+  with `UnsupportedError`; `transferredLength` and `getEndpoint()` return null.
+  `getClientData()` returns its current Dart value, `setClientData()` does
+  nothing, and `close()` does nothing. On Windows, all `UsbRequest` methods and
+  getters throw `UnsupportedError`.
+- Windows-specific methods called on Android throw
+  `UnsupportedError('Unsupported feature under Android')`.
 - `UsbAccessory` and Android Parcelable serialization are outside this API.
+
+### Windows x64
+
+| Task | Public API |
+| --- | --- |
+| Discover physical USB devices and receive attach/detach events | `UsbManager.getDeviceList()`, `deviceAttached`, `deviceDetached` |
+| Inspect descriptors and identity | `UsbDevice`, `UsbConfiguration`, `UsbInterface`, `UsbEndpoint` getters |
+| Read the hub-reported operating speed | `UsbDevice.getSpeed()` |
+| Check the last observed WinUSB binding | `UsbDevice.isWinUsbSupported()` |
+| Open and close an independent logical connection | `openDevice()`, `UsbDeviceConnection.close()` |
+| Claim, release and select an alternate setting | `claimInterface()`, `releaseInterface()`, `setInterface()` |
+| Read raw descriptors and serial numbers | `getRawDescriptors()`, `getSerial()`, `getSerialNumber()` |
+
+Discovery includes devices with other function drivers. `isWinUsbSupported()`
+reads the last observed WinUSB driver binding without opening a function. Call
+`claimInterface()` to attempt access to a particular interface. Windows controls
+exclusive access to each function. Interfaces in the same function can share
+native handles within one logical connection.
+
+Permission methods, `force: true`, file descriptors, configuration selection,
+transfers, queued requests and the WinUSB connection extensions throw
+`UnsupportedError('Unsupported feature under Windows x64')`. The new
+`getCurrentAlternateSetting()`, `getDescriptor()`, `getPowerPolicy()` and
+`setPowerPolicy()` signatures are present on both platforms as unsupported
+operations. Claim the interface before calling `setInterface()` or it throws
+`StateError('Not possible before claimInterface under Windows x64')`.
+
+See the [Windows backend guide](doc/windows_backend.md) for the connection and
+lifecycle contracts and the [diagnostic example](example/README.md#windows-x64)
+for the Windows workflow.
 
 ## Requirements and installation
 
-Use Dart >=3.13.5 <4.0.0, Flutter >=3.47.7, and an Android device running API 28
-(Android 9) or later with USB Host/OTG support. Add the local plugin to your app:
+Use Dart >=3.13.5 <4.0.0 and Flutter >=3.47.7. Run on Android API 28 (Android 9)
+or later with USB Host/OTG support, or on Windows x64. Building for Windows uses
+Visual Studio with the Desktop development with C++ workload and Windows SDK.
+Add the local plugin to your app.
 
 ```yaml
 dependencies:
@@ -58,13 +97,14 @@ another manager does not create another registry.
 Additional Dart isolates are not supported.
 
 On Android, the public Dart classes call the Android implementation directly.
-Name/ID conversion does not start a USB management session. Linux, Windows and
-other non-Android hosts retain the documented fallback values.
+Android name/ID conversion does not start a USB management session.
+Platforms without a backend retain the documented fallback values.
 
 ## Basic workflow
 
-Import `package:usb_host_proxy/usb_host_proxy.dart`, then enumerate devices in an
-async UI action. Let the user choose one, check permission, then open it.
+On Android, import `package:usb_host_proxy/usb_host_proxy.dart`, then enumerate
+devices in an async UI action. Let the user choose one, check permission, then
+open it.
 The map keys are Android device names. If Android's USB service is unavailable,
 enumeration returns an empty map.
 
@@ -80,6 +120,11 @@ Refusal or observed detach while waiting returns false. Enumeration and opening
 never request permission implicitly.
 Device-class policy can also require application permissions such as CAMERA for
 video devices; the plugin does not request those.
+
+For caller-controlled Android permission replies, pass a JNI reference to an
+`android.app.PendingIntent` to `await manager.requestPermissionWithPendingIntent(device, intent)`.
+The future reports submission. Android sends the decision to the supplied
+intent, and the caller owns the intent and its JNI reference.
 
 This function reads information for a chosen, authorized device and always closes
 the connection it opens:
@@ -143,7 +188,8 @@ Views remain valid while that device stays in Android's observed list. Detach,
 observed absence or engine shutdown permanently invalidates every saved device,
 configuration, interface and endpoint view. Java clears their references to the
 original Android descriptors; subsequent reads/operations fail with `StateError`.
-Only the device name, equality and Android-compatible hash remain usable.
+The device name, equality and Android-compatible hash remain usable.
+`toString()` reports that an invalidated descriptor is unavailable.
 Technical JNI references to these inert Java views may remain until Dart GC;
 they retain no USB descriptor or open native connection after cleanup completes.
 Enumerate again for a new view after reconnecting. Equal names/hashes do not
@@ -172,7 +218,9 @@ offset and length zero and can be used for a control request without a data
 stage. OUT copies the selected data at submission. IN requires a writable
 buffer for a non-empty slice and updates only the received prefix. Positive
 results can be short. Zero and negative results pass through unchanged.
-Android handles the transfer timeout and size limits. See
+Android handles the transfer timeout and size limits. The optional
+`winUsbInterface` control-transfer argument is Windows-specific. Passing it on
+Android throws `UnsupportedError`. Windows transfers are currently unsupported. See
 [Android UsbDeviceConnection](https://developer.android.com/reference/android/hardware/usb/UsbDeviceConnection).
 
 Management calls and transfers may run concurrently, even on the same connection.
@@ -341,12 +389,16 @@ and [Activity launch modes](https://developer.android.com/guide/topics/manifest/
 
 ## Tests and verification limits
 
+The Windows backend has native descriptor and session tests and a Flutter
+integration smoke test. The Windows guide lists the commands and the hardware
+checks for WinUSB claims and physical detach. [Windows verification](doc/windows_backend.md#verification)
+
 | Area | Automated checks | Remaining JNI/device verification |
 | --- | --- | --- |
 | Discovery/events | Java tests cover views, name reuse, missing devices, deduplication, Activity intents and lifecycle. | Real list keys, callbacks and USB chooser behavior. |
-| Permissions | Java tests cover independent requests for the same device, out-of-order replies, grant/refusal, old views, late replies, session isolation and errors. | System dialogs, device-class permissions and OEM behavior. |
+| Permissions | Java tests cover independent requests, out-of-order replies, grant/refusal, old views, session isolation, errors and caller-owned reply intents. | System dialogs, delivery to an app-supplied intent, device-class permissions and OEM behavior. |
 | Connections/management | Java tests cover native results/errors, concurrent calls, close exclusion, late opens and cleanup. | Actual kernel/device behavior, settings and resource teardown. |
-| Descriptor getters/equality | Getters read JNI; name/hash survive invalidation. Widget tests use fake descriptors. | JNI values, equality/hash and name/ID conversion. |
+| Descriptor getters/equality | Java tests cover descriptor reads, diagnostic strings and invalidation. Android integration tests cover oversized indexes and IDs at the JNI boundary. | Equality/hash and name/ID conversion on hardware. |
 | Resource ownership | Java tests check clearing every saved descriptor view, late child creation, event admission and native close. | Actual JNI finalization and cleanup on a device. |
 | Diagnostic UI | Widget tests cover selection, cleanup, late results, fixed layout, log colors/history/scrolling and Clear. | Physical-device interaction. |
 | Bulk/control transfers | Robolectric checks parameters, results, errors and close/detach. Android integration tests exercise Dart slices, JNI callbacks and worker lifecycle with mocked USB objects. | Transfer behavior, actual timeouts and unplug during I/O on USB hardware. |

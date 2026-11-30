@@ -6,7 +6,7 @@ import 'package:usb_host_proxy/src/android/android_usb.dart';
 import 'package:usb_host_proxy/usb_host_proxy.dart';
 
 void main() {
-  group('Non-Android fallbacks', () {
+  group('Fallbacks on platforms without a backend', () {
     test(
       'managers preserve empty streams and independent mutable lists',
       () async {
@@ -38,7 +38,7 @@ void main() {
       expect(await UsbDevice.getDeviceNameFromId(-1), isNull);
       expect(await UsbDevice.getDeviceNameFromId(0), isNull);
     });
-  }, skip: Platform.isAndroid);
+  }, skip: Platform.isAndroid || Platform.isWindows);
 
   test(
     'obtaining the Android implementation does not initialise JNI or a session',

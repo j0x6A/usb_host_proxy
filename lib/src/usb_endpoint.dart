@@ -1,9 +1,10 @@
-/// Android USB endpoint API, excluding Parcelable serialization.
+/// USB endpoint descriptor.
 ///
 /// Describes an endpoint; it does not own an open connection or submit transfers.
-/// Values come directly from Android's descriptor object through JNI.
-/// Observed device removal or session termination clears the Java view's descriptor;
-/// subsequent reads fail with [StateError].
+/// Android reads values from the framework descriptor through JNI. Windows reads
+/// the cached descriptor snapshot for the current attachment. Observed removal or
+/// session termination invalidates the view; subsequent reads fail with
+/// [StateError].
 abstract class UsbEndpoint {
   /// Returns bEndpointAddress, including its direction bit.
   int getAddress();

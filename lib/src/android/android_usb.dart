@@ -268,6 +268,22 @@ final class AndroidUsb {
     );
   }
 
+  Future<void> requestPermissionWithPendingIntent(
+    UsbDevice device,
+    JObject pendingIntent,
+  ) async {
+    final session = _session;
+    final native = _device(device).native;
+    return _call<void>(
+      (callback) => session.requestPermissionWithPendingIntent(
+        native,
+        pendingIntent,
+        callback,
+      ),
+      (_) {},
+    );
+  }
+
   Future<UsbDeviceConnection?> openDevice(UsbDevice device) async {
     final session = _session;
     return _call((callback) => session.open(_device(device).native, callback), (
@@ -340,8 +356,10 @@ final class AndroidUsb {
     }
   });
 
-  Future<String?> deviceName(int id) async =>
-      _java(() => _string(j.UsbDevice.getDeviceName(id)));
+  Future<String?> deviceName(int id) async {
+    _checkJniInt(id, 'id');
+    return _java(() => _string(j.UsbDevice.getDeviceName(id)));
+  }
 }
 
 /// Retains a Java view, which stays inert after Java clears its USB descriptor.
@@ -355,8 +373,12 @@ final class _AndroidDevice implements UsbDevice {
   @override
   int get hashCode => _java(native.hashCode$1);
   @override
-  UsbConfiguration getConfiguration(int index) =>
-      _java(() => _AndroidConfiguration(native.getConfiguration(index)!));
+  String toString() => _java(native.toString);
+  @override
+  UsbConfiguration getConfiguration(int index) {
+    _checkJniInt(index, 'index');
+    return _java(() => _AndroidConfiguration(native.getConfiguration(index)!));
+  }
   @override
   int getConfigurationCount() => _java(() => native.configurationCount);
   @override
@@ -370,8 +392,10 @@ final class _AndroidDevice implements UsbDevice {
   @override
   int getDeviceSubclass() => _java(() => native.deviceSubclass);
   @override
-  UsbInterface getInterface(int index) =>
-      _java(() => _AndroidInterface(native.getInterface(index)!));
+  UsbInterface getInterface(int index) {
+    _checkJniInt(index, 'index');
+    return _java(() => _AndroidInterface(native.getInterface(index)!));
+  }
   @override
   int getInterfaceCount() => _java(() => native.interfaceCount);
   @override
@@ -384,9 +408,13 @@ final class _AndroidDevice implements UsbDevice {
   @override
   Future<String?> getSerialNumber() => _call(native.serial, _resultString);
   @override
+  int getSpeed() => _unsupportedAndroidFeature();
+  @override
   int getVendorId() => _java(() => native.vendorId);
   @override
   String getVersion() => _java(() => _string(native.version)!);
+  @override
+  bool isWinUsbSupported() => _unsupportedAndroidFeature();
 }
 
 /// Descriptor reads and validity checks are both performed by the Java view.
@@ -394,10 +422,14 @@ final class _AndroidConfiguration implements UsbConfiguration {
   final j.UsbHostProxy$Configuration native;
   _AndroidConfiguration(this.native);
   @override
+  String toString() => _java(native.toString);
+  @override
   int getId() => _java(() => native.id);
   @override
-  UsbInterface getInterface(int index) =>
-      _java(() => _AndroidInterface(native.getInterface(index)!));
+  UsbInterface getInterface(int index) {
+    _checkJniInt(index, 'index');
+    return _java(() => _AndroidInterface(native.getInterface(index)!));
+  }
   @override
   int getInterfaceCount() => _java(() => native.interfaceCount);
   @override
@@ -414,10 +446,14 @@ final class _AndroidInterface implements UsbInterface {
   final j.UsbHostProxy$Interface native;
   _AndroidInterface(this.native);
   @override
+  String toString() => _java(native.toString);
+  @override
   int getAlternateSetting() => _java(() => native.alternateSetting);
   @override
-  UsbEndpoint getEndpoint(int index) =>
-      _java(() => _AndroidEndpoint(native.getEndpoint(index)!));
+  UsbEndpoint getEndpoint(int index) {
+    _checkJniInt(index, 'index');
+    return _java(() => _AndroidEndpoint(native.getEndpoint(index)!));
+  }
   @override
   int getEndpointCount() => _java(() => native.endpointCount);
   @override
@@ -435,6 +471,8 @@ final class _AndroidInterface implements UsbInterface {
 final class _AndroidEndpoint implements UsbEndpoint {
   final j.UsbHostProxy$Endpoint native;
   _AndroidEndpoint(this.native);
+  @override
+  String toString() => _java(native.toString);
   @override
   int getAddress() => _java(() => native.address);
   @override
@@ -714,7 +752,9 @@ final class _AndroidConnection implements UsbDeviceConnection {
     int offset = 0,
     int? length,
     int timeout = 0,
+    UsbInterface? winUsbInterface,
   }) async {
+    if (winUsbInterface != null) _unsupportedAndroidFeature();
     _checkJniInt(requestType, 'requestType');
     _checkJniInt(request, 'request');
     _checkJniInt(value, 'value');
@@ -761,27 +801,50 @@ final class _AndroidConnection implements UsbDeviceConnection {
     }
   }
 
-  // Windows pipe operations remain unsupported on Android.
+  // WinUSB extensions remain unsupported on Android.
+  @override
+  Future<int> getCurrentAlternateSetting(UsbInterface intf) async =>
+      _unsupportedAndroidFeature();
+  @override
+  Future<Uint8List> getDescriptor(
+    UsbInterface intf,
+    int type,
+    int index, {
+    int languageId = 0,
+    required int length,
+  }) async => _unsupportedAndroidFeature();
+  @override
+  Future<Uint8List> getPowerPolicy(UsbInterface intf, int policyType) async =>
+      _unsupportedAndroidFeature();
+  @override
+  Future<bool> setPowerPolicy(
+    UsbInterface intf,
+    int policyType,
+    Uint8List value,
+  ) async => _unsupportedAndroidFeature();
   @override
   Future<bool> resetPipe(UsbInterface intf, UsbEndpoint endpoint) async =>
-      throw UnsupportedError('WinUSB is not available on Android');
+      _unsupportedAndroidFeature();
   @override
   Future<bool> abortPipe(UsbInterface intf, UsbEndpoint endpoint) async =>
-      throw UnsupportedError('WinUSB is not available on Android');
+      _unsupportedAndroidFeature();
   @override
   Future<bool> flushPipe(UsbInterface intf, UsbEndpoint endpoint) async =>
-      throw UnsupportedError('WinUSB is not available on Android');
+      _unsupportedAndroidFeature();
   @override
   Future<bool> setPipePolicy(
     UsbInterface intf,
-    UsbEndpoint endpoint,
+    UsbEndpoint? endpoint,
     int policyType,
     Uint8List value,
-  ) async => throw UnsupportedError('WinUSB is not available on Android');
+  ) async => _unsupportedAndroidFeature();
   @override
   Future<Uint8List?> getPipePolicy(
     UsbInterface intf,
-    UsbEndpoint endpoint,
+    UsbEndpoint? endpoint,
     int policyType,
-  ) async => throw UnsupportedError('WinUSB is not available on Android');
+  ) async => _unsupportedAndroidFeature();
 }
+
+Never _unsupportedAndroidFeature() =>
+    throw UnsupportedError('Unsupported feature under Android');

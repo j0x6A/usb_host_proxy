@@ -4,11 +4,12 @@ import 'dart:typed_data';
 import 'android/android_usb.dart';
 import 'usb_device_connection.dart';
 import 'usb_endpoint.dart';
+import 'windows/windows_usb.dart';
 
 /// A reusable asynchronous request for a bulk or interrupt endpoint.
 ///
-/// Queued requests use Android's USB host API. On other platforms [initialize],
-/// [queue], and [cancel] fail with [UnsupportedError].
+/// Queued requests use Android's USB host API. On Windows the request methods
+/// and completion getter throw [UnsupportedError].
 class UsbRequest {
   /// Creates an uninitialized request, matching Android's public constructor.
   UsbRequest();
@@ -20,15 +21,19 @@ class UsbRequest {
   ///
   /// Null until the first completion. Read it when [UsbDeviceConnection.requestWait]
   /// returns, before another completion for this object can be delivered.
-  int? get transferredLength => _android?.transferredLength;
+  int? get transferredLength => Platform.isWindows
+      ? unsupportedWindowsFeature()
+      : _android?.transferredLength;
 
   /// Returns the caller's context data.
-  Object? getClientData() => _clientData;
+  Object? getClientData() =>
+      Platform.isWindows ? unsupportedWindowsFeature() : _clientData;
 
   /// Sets the caller's context data.
   ///
   /// On Android this stays in Dart and survives initialization and close.
   void setClientData(Object? data) {
+    if (Platform.isWindows) unsupportedWindowsFeature();
     if (Platform.isAndroid) _clientData = data;
   }
 
@@ -36,7 +41,9 @@ class UsbRequest {
   ///
   /// The plugin returns null when there is no successful live binding, including
   /// after Android returns false from initialization.
-  UsbEndpoint? getEndpoint() => _android?.getEndpoint();
+  UsbEndpoint? getEndpoint() => Platform.isWindows
+      ? unsupportedWindowsFeature()
+      : _android?.getEndpoint();
 
   /// Initializes this request for [endpoint] on [connection].
   ///
@@ -73,11 +80,14 @@ class UsbRequest {
   /// Receive the completion before retrying, or close the whole connection.
   /// Closing an unbound or already closed request succeeds.
   Future<void> close() async {
+    if (Platform.isWindows) unsupportedWindowsFeature();
     final android = _android;
     if (android != null) await android.close();
   }
 
-  AndroidUsbRequest _requireAndroid() =>
-      _android ??
-      (throw UnsupportedError('USB request transport is not implemented'));
+  AndroidUsbRequest _requireAndroid() {
+    if (Platform.isWindows) unsupportedWindowsFeature();
+    return _android ??
+        (throw UnsupportedError('USB request transport is not implemented'));
+  }
 }

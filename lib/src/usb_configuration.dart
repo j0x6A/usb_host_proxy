@@ -1,11 +1,12 @@
 import 'usb_interface.dart';
 
-/// Android USB configuration API, excluding Parcelable serialization.
+/// USB configuration descriptor.
 ///
 /// This is descriptor information, not the connection's selected configuration.
-/// The Dart adapter reads the original Android object through JNI.
-/// Device removal or session termination clears the Java view's descriptor; subsequent
-/// reads fail with [StateError], including reads through saved child objects.
+/// Android reads the original framework object through JNI; Windows reads its
+/// cached descriptor snapshot. Device removal or session termination invalidates
+/// the view; subsequent reads fail with [StateError], including reads through
+/// saved child objects.
 abstract class UsbConfiguration {
   /// Returns bConfigurationValue, not the configuration's list index.
   int getId();
@@ -18,6 +19,9 @@ abstract class UsbConfiguration {
   int getInterfaceCount();
 
   /// Maximum power consumption in milliamps.
+  ///
+  /// Windows uses the USB operating speed when available to interpret the
+  /// descriptor. Android returns the framework's reported value.
   int getMaxPower();
 
   /// Returns the configuration name, if available.

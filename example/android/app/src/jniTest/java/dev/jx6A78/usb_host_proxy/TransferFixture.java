@@ -3,8 +3,10 @@ package dev.jx6A78.usb_host_proxy;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.hardware.usb.UsbConfiguration;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
 import android.hardware.usb.UsbEndpoint;
@@ -43,11 +45,15 @@ public final class TransferFixture {
         Context context = (Context) field.get(UsbHostProxy.session(engineId));
         UsbManager manager = mock(UsbManager.class);
         UsbDevice device = mock(UsbDevice.class);
+        UsbConfiguration configuration = mock(UsbConfiguration.class);
         UsbInterface intf = mock(UsbInterface.class);
         UsbEndpoint in = mock(UsbEndpoint.class);
         UsbEndpoint out = mock(UsbEndpoint.class);
         UsbEndpoint unsupported = mock(UsbEndpoint.class);
         when(device.getDeviceName()).thenReturn(NAME);
+        when(device.toString()).thenReturn("framework USB device");
+        when(device.getConfiguration(0)).thenReturn(configuration);
+        when(configuration.getInterface(0)).thenReturn(intf);
         when(device.getInterface(0)).thenReturn(intf);
         when(intf.getEndpoint(0)).thenReturn(in);
         when(intf.getEndpoint(1)).thenReturn(out);
@@ -76,6 +82,7 @@ public final class TransferFixture {
     }
 
     public static void removeDevice() { present = false; }
+    public static PendingIntent permissionIntent() { return mock(PendingIntent.class); }
     public static boolean transferEntered() { return entered; }
     public static void resumeTransfer() { resume.countDown(); }
     public static void failNextWait() { waitError.set(true); }

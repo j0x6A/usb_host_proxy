@@ -1,12 +1,11 @@
 // Preserve the identifiers used by Android and the Windows SDK.
 // ignore_for_file: constant_identifier_names
 
-/// Android USB protocol constants and WinUSB pipe policy identifiers.
+/// Android USB protocol constants and Windows USB speed and policy identifiers.
 ///
 /// All 33 Android constants keep their original names and numeric values.
-/// WinUSB policies are used by `UsbDeviceConnection.setPipePolicy` and
-/// `UsbDeviceConnection.getPipePolicy`. Boolean policies use one byte (zero is
-/// false; nonzero is true). Unsigned 32-bit policies use four little-endian bytes.
+/// WinUSB pipe and power policy values use one byte for booleans and four
+/// little-endian bytes for unsigned 32-bit values. Zero represents false.
 ///
 /// References:
 /// https://developer.android.com/reference/android/hardware/usb/UsbConstants
@@ -150,4 +149,26 @@ class UsbConstants {
 
   /// WinUSB boolean policy: reset the pipe when resuming from suspend.
   static const int RESET_PIPE_ON_RESUME = 0x09;
+
+  // Windows: WinUSB power policies.
+
+  /// WinUSB boolean policy for selective suspend of an idle device.
+  static const int AUTO_SUSPEND = 0x81;
+
+  /// WinUSB uint32 policy for the minimum idle time in milliseconds.
+  static const int SUSPEND_DELAY = 0x83;
+
+  // Windows: USB_DEVICE_SPEED values returned by UsbDevice.getSpeed().
+
+  /// The device operates at low speed.
+  static const int UsbLowSpeed = 0;
+
+  /// The device operates at full speed.
+  static const int UsbFullSpeed = 1;
+
+  /// The device operates at high speed.
+  static const int UsbHighSpeed = 2;
+
+  /// The device operates at SuperSpeed or higher.
+  static const int UsbSuperSpeed = 3;
 }

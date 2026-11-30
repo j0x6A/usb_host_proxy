@@ -1,12 +1,13 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:usb_host_proxy/usb_host_proxy.dart';
 
 /// Explicit console category; USB events are independent of operation outcomes.
 enum _LogLevel { info, usbEvent, success, warning, error }
 
-/// Uses the real public manager in the Android engine's root isolate.
+/// Uses the real public manager in the engine's root isolate.
 void main() => runApp(UsbDiagnosticsApp());
 
 /// USB/launcher-started diagnostics. Tests supply a manager without starting JNI.
@@ -28,14 +29,21 @@ class UsbDiagnosticsApp extends StatefulWidget {
 /// Selection/discovery/check versions invalidate results independently. A stale
 /// Open result still has a resource to close, even though its UI result is ignored.
 class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
+  // Use the same Material spacing, tap targets and ink effects on both platforms.
+  static final _theme = ThemeData(
+    platform: TargetPlatform.android,
+    splashFactory: InkRipple.splashFactory,
+  );
+  static const _unsupported = 'Unsupported';
+
   /// Cancelled on dispose; subscriptions are installed before the first scan.
   StreamSubscription<UsbDevice>? _attached;
   StreamSubscription<UsbDevice>? _detached;
 
-  /// Latest accepted enumeration, keyed by the unchanged public Android name.
+  /// Latest accepted enumeration, keyed by the public device name.
   Map<String, UsbDevice> _devices = {};
 
-  /// Selected Android device-list key.
+  /// Selected device-list key.
   String? _selectedName;
 
   /// Retained original selection; not replaced by a new adapter on each scan.
@@ -66,8 +74,9 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
   String _connectionState = 'Closed';
   String? _scanError;
 
-  /// Results of the last successful paired read; cleared on retry or selection.
+  /// Results of the last metadata read.
   int? _fileDescriptor;
+  String? _serial;
   String? _rawDescriptors;
 
   /// Chronological history retained until Clear or disposal, without a size limit.
@@ -85,7 +94,7 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
   final ScrollController _rawScroll = ScrollController();
   final ScrollController _descriptorScroll = ScrollController();
 
-  // Versions arbitrate UI results; Android names identify device-list entries.
+  // Versions arbitrate UI results; names identify device-list entries.
   int _selectionVersion = 0;
   int _scanVersion = 0;
   int _permissionVersion = 0;
@@ -104,6 +113,13 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
 
   /// Discovery/selection can continue while USB action buttons are gated.
   bool get _idle => _pendingActions == 0;
+
+  bool get _windows => defaultTargetPlatform == TargetPlatform.windows;
+
+  bool get _canOpen =>
+      _device != null &&
+      _connection == null &&
+      (_windows || (_permission == true && !_checkingPermission));
 
   /// A completion may mutate selected state only while its selection is current.
   bool _current(int version) => _alive && version == _selectionVersion;
@@ -176,8 +192,12 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
       final name = device.getDeviceName();
       _log('${attached ? 'Attached' : 'Detached'}: $name', _LogLevel.usbEvent);
       if (!attached) {
-        if (_selectedName == name && _isDetached(_device)) _select(null);
-        if (_isDetached(_devices[name])) {
+        if (_selectedName == name &&
+            (_windows ? _device == device : _isDetached(_device))) {
+          _select(null);
+        }
+        final listed = _devices[name];
+        if (_windows ? listed == device : _isDetached(listed)) {
           setState(() => _devices.remove(name));
         }
       }
@@ -187,7 +207,7 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
     unawaited(_refresh());
   }
 
-  /// Java rejects descriptor reads on the removed attachment. A live view can
+  /// Native code rejects descriptor reads on a removed attachment. A live view can
   /// share its name, including when the cached and selected views differ.
   bool _isDetached(UsbDevice? device) {
     if (device == null) return false;
@@ -218,7 +238,7 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
         _log('Selected device is no longer present', _LogLevel.info);
         _select(null);
       }
-      if (_device != null && _idle) {
+      if (!_windows && _device != null && _idle) {
         unawaited(_checkPermission(_device!, _selectionVersion));
       }
     } catch (error) {
@@ -250,6 +270,7 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
       _checkingPermission = false;
       _connectionState = 'Closed';
       _fileDescriptor = null;
+      _serial = null;
       _rawDescriptors = null;
     });
     if (previous != null) unawaited(_closeOwned(previous, 'Selection cleanup'));
@@ -266,7 +287,7 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
     } catch (error) {
       _log('Interface enumeration failed: $error', _LogLevel.error);
     }
-    unawaited(_checkPermission(device, version));
+    if (!_windows) unawaited(_checkPermission(device, version));
   }
 
   /// Non-dialog check guarded against both selection changes and newer checks.
@@ -343,7 +364,9 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
     version,
   ) async {
     final device = _device;
-    if (device == null || _permission == true || _checkingPermission) return;
+    if (_windows || device == null || _permission == true || _checkingPermission) {
+      return;
+    }
     ++_permissionVersion; // Invalidate older automatic hasPermission results.
     setState(() => _checkingPermission = false);
     final allowed = await widget.manager.requestPermission(device);
@@ -359,12 +382,7 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
   /// Every successful Open resets the interface selector to None, not its first item.
   Future<void> _open() => _run('Open', (version) async {
     final device = _device;
-    if (device == null ||
-        _permission != true ||
-        _checkingPermission ||
-        _connection != null) {
-      return;
-    }
+    if (device == null || !_canOpen) return;
     setState(() => _connectionState = 'Opening…');
     UsbDeviceConnection? opened;
     try {
@@ -403,6 +421,7 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
       _connection = null;
       _connectionState = 'Closing…';
       _fileDescriptor = null;
+      _serial = null;
       _rawDescriptors = null;
     });
     try {
@@ -421,30 +440,46 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
     }
   });
 
-  /// Reads connection metadata, not USB transport; publishes only a complete pair.
-  /// A change between the two awaits prevents further access to the old handle.
-  /// Missing/invalid metadata changes only the log category, not the native result.
+  /// Checks ownership after each read before using the connection again.
+  /// A serial read failure still leaves FD and raw descriptor results available.
   Future<void> _readConnection() => _run('Read connection', (version) async {
     final connection = _connection;
     if (connection == null) return;
     setState(() {
       _fileDescriptor = null;
+      _serial = null;
       _rawDescriptors = null;
     });
-    final fd = await connection.getFileDescriptor();
+    final fd = _windows ? null : await connection.getFileDescriptor();
     if (!_current(version) || !identical(connection, _connection)) return;
     final raw = await connection.getRawDescriptors();
     if (!_current(version) || !identical(connection, _connection)) return;
+    String? serial;
+    Object? serialError;
+    try {
+      serial = await connection.getSerial();
+    } catch (error) {
+      if (!_current(version) || !identical(connection, _connection)) rethrow;
+      serialError = error;
+    }
+    if (!_current(version) || !identical(connection, _connection)) return;
+    final serialResult = serialError == null ? serial : 'Error: $serialError';
     setState(() {
       _fileDescriptor = fd;
+      _serial = serialResult;
       _rawDescriptors = raw == null
           ? 'null'
           : '${raw.length} bytes: ${raw.take(256).map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ')}'
                 '${raw.length > 256 ? ' … (display limited to 256 bytes)' : ''}';
     });
     _log(
-      'Read connection: fd=$fd, raw=${raw?.length ?? 'null'}',
-      fd >= 0 && raw != null ? _LogLevel.success : _LogLevel.warning,
+      'Read connection: fd=${fd ?? _unsupported}, raw=${raw?.length ?? 'null'}, '
+      'serial=${serialResult ?? 'unavailable'}',
+      serialError != null
+          ? _LogLevel.error
+          : (fd == null || fd >= 0) && raw != null
+          ? _LogLevel.success
+          : _LogLevel.warning,
     );
   });
 
@@ -457,7 +492,10 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
         final intf = _interfaces[index];
         final id = intf.getId();
         final success = claim
-            ? await connection.claimInterface(intf, force: _forceClaim)
+            ? await connection.claimInterface(
+                intf,
+                force: !_windows && _forceClaim,
+              )
             : await connection.releaseInterface(intf);
         if (!_current(version) || !identical(connection, _connection)) return;
         _log(
@@ -465,6 +503,21 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
           success ? _LogLevel.success : _LogLevel.warning,
         );
       });
+
+  Future<void> _setInterface() => _run('Set Interface', (version) async {
+    final connection = _connection;
+    final index = _interfaceIndex;
+    if (connection == null || index == null) return;
+    final intf = _interfaces[index];
+    final id = intf.getId();
+    final alternate = intf.getAlternateSetting();
+    final success = await connection.setInterface(intf);
+    if (!_current(version) || !identical(connection, _connection)) return;
+    _log(
+      'Set Interface $id alt $alternate: $success',
+      success ? _LogLevel.success : _LogLevel.warning,
+    );
+  });
 
   /// Settles subscription cleanup errors without an unhandled dispose-time future.
   Future<void> _cancel(StreamSubscription<UsbDevice>? subscription) async {
@@ -496,7 +549,7 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
     super.dispose();
   }
 
-  /// Common VID/PID/address formatting; never changes values sent to Android.
+  /// Common VID/PID/address formatting for display.
   String _hex(int value) => '0x${value.toRadixString(16).padLeft(4, '0')}';
 
   /// One reserved line: long values/errors never move the sections below it.
@@ -533,6 +586,16 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
       subtitle += ' / Product name error: $error';
     }
     return '$name — $subtitle';
+  }
+
+  String _winUsbBinding(UsbDevice? device) {
+    if (!_windows) return _unsupported;
+    if (device == null) return '—';
+    try {
+      return device.isWinUsbSupported() ? 'present' : 'absent';
+    } catch (error) {
+      return 'Error: $error';
+    }
   }
 
   /// Displays all configurations without claiming or selecting any of them.
@@ -653,18 +716,16 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
               : 'Interface $id: ${_connection == null ? 'no open connection' : 'selected'}',
         ),
         _statusLine('interface-error', descriptorError ?? 'Interface error: —'),
-        const Text(
-          'Claim/Release results are shown in the console; Android manages ownership.',
-        ),
+        const Text('Windows requires a claim before Set Interface.'),
         SwitchListTile(
           key: const Key('force'),
           title: Text(
-            'Force claim: ${_forceClaim ? 'ON' : 'OFF'}',
+            'Force claim: ${_windows ? _unsupported : _forceClaim ? 'ON' : 'OFF'}',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
-          value: _forceClaim,
-          onChanged: _idle && descriptorError == null
+          value: !_windows && _forceClaim,
+          onChanged: !_windows && _idle && descriptorError == null
               ? (value) => setState(() => _forceClaim = value)
               : null,
         ),
@@ -683,6 +744,11 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
                   : null,
               child: const Text('Release'),
             ),
+            ElevatedButton(
+              key: const Key('set-interface'),
+              onPressed: usable ? _setInterface : null,
+              child: const Text('Set Interface'),
+            ),
           ],
         ),
       ],
@@ -694,8 +760,16 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
     final device = _device;
     final selection = _selectionVersion;
     final scan = _scanVersion;
+    final permissionStatus = _windows
+        ? _unsupported
+        : switch (_permission) {
+            null => 'unknown',
+            true => 'granted',
+            false => 'not granted',
+          };
     return MaterialApp(
       title: 'USB Host diagnostics',
+      theme: _theme,
       home: Scaffold(
         appBar: AppBar(title: const Text('USB Host diagnostics')),
         body: ListView(
@@ -724,7 +798,7 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
             ),
             DropdownButton<String>(
               key: const Key('devices'),
-              // Android device paths are nonempty; empty is the UI-only None value.
+              // Device names are nonempty; empty is the UI-only None value.
               value: _selectedName ?? '',
               isExpanded: true,
               items: [
@@ -762,14 +836,14 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
                   : _deviceLabel(_selectedName!, device),
             ),
             _statusLine(
+              'winusb-status',
+              'WinUSB driver binding: ${_winUsbBinding(device)}',
+            ),
+            _statusLine(
               'permission-status',
               _checkingPermission
                   ? 'Checking permission…'
-                  : 'Permission: ${_permission == null
-                        ? 'unknown'
-                        : _permission!
-                        ? 'granted'
-                        : 'not granted'}',
+                  : 'Permission: $permissionStatus',
             ),
             _statusLine('connection-status', 'Connection: $_connectionState'),
             _statusLine(
@@ -787,7 +861,8 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
                 ElevatedButton(
                   key: const Key('permission'),
                   onPressed:
-                      device != null &&
+                      !_windows &&
+                          device != null &&
                           _idle &&
                           !_checkingPermission &&
                           _permission != true
@@ -797,14 +872,7 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
                 ),
                 ElevatedButton(
                   key: const Key('open'),
-                  onPressed:
-                      device != null &&
-                          _idle &&
-                          !_checkingPermission &&
-                          _permission == true &&
-                          _connection == null
-                      ? _open
-                      : null,
+                  onPressed: _idle && _canOpen ? _open : null,
                   child: const Text('Open'),
                 ),
                 ElevatedButton(
@@ -817,14 +885,15 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
                   onPressed: _idle && _connection != null
                       ? _readConnection
                       : null,
-                  child: const Text('Read FD / raw descriptors'),
+                  child: const Text('Read connection'),
                 ),
               ],
             ),
             _statusLine(
               'file-descriptor',
-              'File descriptor: ${_fileDescriptor ?? ''}',
+              'File descriptor: ${_windows ? _unsupported : _fileDescriptor ?? ''}',
             ),
+            _statusLine('serial-number', 'Serial number: ${_serial ?? '—'}'),
             SizedBox(
               key: const Key('raw-panel'),
               height: 80,
@@ -865,6 +934,7 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
               color: Colors.black,
               child: Scrollbar(
                 controller: _consoleScroll,
+                interactive: true,
                 child: ListView.builder(
                   key: const Key('console'),
                   controller: _consoleScroll,
