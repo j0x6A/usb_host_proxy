@@ -1,3 +1,14 @@
+## 0.7.2
+
+- Clarify the meaning and origin of `UsbException.value` and the diagnostic
+  details carried by `source` and `message`.
+- Preserve WinUSB getter error codes and reported lengths, and improve
+  `claimInterface()` diagnostics for configuration and function-probe failures.
+- Identify translated Java exceptions by their concrete throwable class while
+  retaining the original exception details.
+- Align Android and Windows backend documentation and regression fixtures with
+  the reported error semantics.
+
 ## 0.7.1
 
 - Report USB operation failures as `UsbException` with `UsbErrorType`, a

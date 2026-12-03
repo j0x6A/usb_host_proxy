@@ -525,11 +525,12 @@ struct UsbSession::Connection {
         ULONG size = sizeof(value);
         if (!WinUsb_GetPipePolicy(route.handle, route.pipe,
                                  static_cast<ULONG>(args.value), &size, &value)) {
-          const auto code = GetLastError();
-          return Win32Diagnostic(Reply{Status::absent}, "WinUsb_GetPipePolicy/GetLastError", code);
+          throw NativeFailure("Could not read the WinUSB pipe policy",
+                              "WinUsb_GetPipePolicy/GetLastError", GetLastError());
         }
         if (size > sizeof(value)) {
-          throw NativeFailure("Invalid WinUSB pipe policy size", "WinUsb_GetPipePolicy/size");
+          throw NativeFailure("Invalid WinUSB pipe policy size",
+                              "WinUsb_GetPipePolicy/reported size", size);
         }
         const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
         return Reply{Status::ok, 0, {bytes, bytes + size}};
@@ -545,7 +546,8 @@ struct UsbSession::Connection {
                               "WinUsb_GetDescriptor/GetLastError", GetLastError());
         }
         if (size > bytes.size()) {
-          throw NativeFailure("Invalid WinUSB descriptor size", "WinUsb_GetDescriptor/size");
+          throw NativeFailure("Invalid WinUSB descriptor size",
+                              "WinUsb_GetDescriptor/reported size", size);
         }
         bytes.resize(size);
         return Reply{Status::ok, 0, std::move(bytes)};
@@ -561,7 +563,8 @@ struct UsbSession::Connection {
                               "WinUsb_GetPowerPolicy/GetLastError", GetLastError());
         }
         if (size > capacity) {
-          throw NativeFailure("Invalid WinUSB power policy size", "WinUsb_GetPowerPolicy/size");
+          throw NativeFailure("Invalid WinUSB power policy size",
+                              "WinUsb_GetPowerPolicy/reported size", size);
         }
         const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
         return Reply{Status::ok, 0, {bytes, bytes + size}};
@@ -1081,8 +1084,19 @@ struct UsbSession::Connection {
   Reply Claim(uint8_t number, uint8_t configuration) {
     const auto active_configuration = ReadActiveConfiguration(device->path);
     if (!device->valid || closing) return {Status::invalid};
-    if (!active_configuration || !*active_configuration ||
-        *active_configuration != configuration) return Number(false);
+    if (!active_configuration) {
+      constexpr std::string_view message = "Could not read the active USB configuration";
+      return {Status::ok, 0, {message.begin(), message.end()},
+              "ReadActiveConfiguration/null result"};
+    }
+    if (!*active_configuration || *active_configuration != configuration) {
+      const auto message = !*active_configuration ? "USB device has no active configuration"
+          : "USB configuration " + std::to_string(configuration) +
+                " is inactive. Active configuration is " + std::to_string(*active_configuration);
+      return {Status::ok, 0, {message.begin(), message.end()},
+              "Connection::Claim/inactive configuration/false result"};
+    }
+    // A failed probe can concern a function that does not own this interface.
     auto failure = Number(false);
     for (auto& function : functions) {
       if (!device->valid || closing) return {Status::invalid};

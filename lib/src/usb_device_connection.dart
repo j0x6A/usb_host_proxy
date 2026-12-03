@@ -57,7 +57,9 @@ abstract class UsbDeviceConnection {
   /// Android decides whether the claim is allowed, including repeated calls.
   /// Android receives [force] unchanged. A failed claim throws [UsbException].
   /// On Windows the corresponding WinUSB function is opened as needed. Passing
-  /// `force: true` reports [UsbErrorType.unsupported].
+  /// `force: true` reports [UsbErrorType.unsupported]. An inactive configuration
+  /// reports [UsbErrorType.state]. A Win32 probe diagnostic describes a step in
+  /// the search for a suitable function.
   Future<void> claimInterface(UsbInterface intf, {bool force = false});
 
   /// Releases this connection's interface claim according to OS access rules.
@@ -180,6 +182,7 @@ abstract class UsbDeviceConnection {
   /// descriptors. [length] is the buffer capacity in bytes.
   ///
   /// Returns the bytes reported by WinUSB and throws [UsbException] on failure.
+  /// If WinUSB reports an insufficient buffer, the exception has [UsbErrorType.range].
   /// On Android this reports [UsbErrorType.unsupported].
   Future<Uint8List> getDescriptor(
     UsbInterface intf,

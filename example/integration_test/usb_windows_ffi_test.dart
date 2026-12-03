@@ -274,6 +274,21 @@ void main() {
     );
     await expectLater(first.setInterface(intf), requiresClaim);
     await expectLater(first.releaseInterface(intf), _throwsUsb(UsbErrorType.state));
+    final inactive = device.getConfiguration(1).getInterface(0);
+    await expectLater(
+      first.claimInterface(inactive),
+      throwsA(
+        isA<UsbException>()
+            .having((error) => error.type, 'type', UsbErrorType.state)
+            .having((error) => error.value, 'false result', 0)
+            .having((error) => error.message, 'message', contains('Active configuration is 1'))
+            .having(
+              (error) => error.source,
+              'source',
+              endsWith('/Connection::Claim/inactive configuration/false result'),
+            ),
+      ),
+    );
 
     await expectLater(
       first.getDescriptor(intf, 3, 0, languageId: 0x10000, length: 18),
@@ -303,7 +318,40 @@ void main() {
     await first.close().timeout(_deadline);
     await expectLater(first.getRawDescriptors(), _throwsUsb(UsbErrorType.state));
     await second.claimInterface(intf);
+    final competing = await _open(manager, device);
+    await expectLater(
+      competing.claimInterface(intf),
+      throwsA(
+        isA<UsbException>()
+            .having((error) => error.type, 'type', UsbErrorType.other)
+            .having((error) => error.value, 'Win32 code', 32)
+            .having(
+              (error) => error.source,
+              'source',
+              endsWith('/last failed probe/CreateFileW/GetLastError'),
+            ),
+      ),
+    );
     expect(await second.getDescriptor(intf, 1, 0, length: 18), [1, 0, 0, 0, 3]);
+    expect(await second.getDescriptor(intf, 1, 0, length: 0), isEmpty);
+    await expectLater(
+      second.getDescriptor(intf, 1, 0, length: 1),
+      throwsA(
+        isA<UsbException>()
+            .having((error) => error.type, 'type', UsbErrorType.range)
+            .having((error) => error.value, 'Win32 code', 122)
+            .having((error) => error.source, 'source', endsWith('/WinUsb_GetDescriptor/GetLastError')),
+      ),
+    );
+    await expectLater(
+      second.getDescriptor(intf, 0xff, 0xfe, length: 4),
+      throwsA(
+        isA<UsbException>()
+            .having((error) => error.type, 'type', UsbErrorType.other)
+            .having((error) => error.value, 'reported size', 5)
+            .having((error) => error.source, 'source', endsWith('/WinUsb_GetDescriptor/reported size')),
+      ),
+    );
     final controls = WindowsUsbFixture();
     final pipe = intf.getEndpoint(2);
     for (final (operation, call) in [
@@ -327,6 +375,7 @@ void main() {
       throwsA(isA<UsbException>()
           .having((error) => error.type, 'type', UsbErrorType.argument)
           .having((error) => error.value, 'Win32 code', 87)
+          .having((error) => error.message, 'message', 'Could not read the WinUSB pipe policy')
           .having((error) => error.source, 'source', endsWith('/WinUsb_GetPipePolicy/GetLastError'))),
     );
   }, skip: !fixture);

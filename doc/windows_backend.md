@@ -55,9 +55,15 @@ through WinUSB. The backend opens each function exclusively. Within a
 connection, claims for interfaces that belong to one function share its file
 and primary WinUSB handles. `releaseInterface()` releases the claim and its
 associated handle, when applicable. The last release closes the function.
-Releasing an absent claim reports `UsbErrorType.state` in Dart.
-When a claim fails after a Win32 probe failed, the diagnostic code and source
-identify the last failed probe.
+Releasing an absent claim reports `UsbErrorType.state` in Dart. Claiming a
+descriptor from an inactive configuration or claiming an unconfigured device
+also reports `UsbErrorType.state`. An unsuccessful active-configuration read
+reports `UsbErrorType.other` and identifies `ReadActiveConfiguration`.
+
+If the search fails with Win32 probe diagnostics, `value` contains the original
+code from the last failed probe and `source` names its native call under
+`/last failed probe/`. The search can probe functions associated with other
+interfaces, so the claim reports `UsbErrorType.other` in this case.
 `close()` releases the connection's resources and can be called repeatedly.
 [WinUSB interface handles](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getassociatedinterface)
 
@@ -103,10 +109,13 @@ failure. Windows and driver configuration determine whether selective suspend is
 [set](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_setpowerpolicy),
 [power management](https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/winusb-power-management)
 
-Native failures throw `UsbException`. Its `source` identifies the public
-operation and the WinUSB call. The original Win32 code is preserved when
-available. For example, a failed descriptor read reports
+The WinUSB getters report failures through the same native error response.
+`UsbException.source` identifies the public operation and WinUSB call, and
+`value` preserves the original Win32 code. For example, a failed descriptor read reports
 `UsbDeviceConnection.getDescriptor/Windows/WinUsb_GetDescriptor/GetLastError`.
+`ERROR_INSUFFICIENT_BUFFER` for `getDescriptor()` reports `UsbErrorType.range`
+because the caller supplies the buffer capacity. If a successful native read
+reports a size beyond its buffer, the exception identifies the reported size.
 These synchronous WinUSB calls run on the Windows thread pool. Release, close
 and detach wait for an admitted synchronous call before freeing its handle.
 
@@ -173,8 +182,10 @@ selected pipe, and flush discards WinUSB's cached data.
 [WinUSB pipe policies](https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/winusb-functions-for-pipe-policy-modification)
 
 Asynchronous FFI replies carry the native result and optional Win32 code and
-transfer count in separate fields. Dart translates failures and delivers any
-received data before exposing the exception.
+transfer count in separate fields. The `absent` status represents missing
+optional data such as a serial number. `getPipePolicy()` reports a WinUSB
+failure as `native_error`, with the original code. Dart translates failures
+and delivers any received transfer data before exposing the exception.
 
 ## Attachment lifetime
 

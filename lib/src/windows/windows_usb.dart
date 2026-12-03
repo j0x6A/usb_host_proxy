@@ -434,6 +434,11 @@ final class _WindowsSession implements Finalizable {
     final errorType = type ?? switch (origin) {
       'Connection::Resolve' => UsbErrorType.state,
       'Connection::ResolveControl' => UsbErrorType.argument,
+      'Connection::Claim/inactive configuration/false result' =>
+        UsbErrorType.state,
+      // ERROR_INSUFFICIENT_BUFFER applies to the caller's descriptor capacity.
+      'WinUsb_GetDescriptor/GetLastError' when value == 122 =>
+        UsbErrorType.range,
       _ when origin.endsWith('/GetLastError') || origin.endsWith('/Win32') =>
         _win32Type(value),
       _ => UsbErrorType.other,
@@ -730,8 +735,7 @@ final class _WindowsSession implements Finalizable {
         value, timeout, length, staging,
       );
     });
-    // The native pipe policy getter uses absent to report WinUSB failure.
-    return _decodeReply(name, reply, () => reply) ?? reply;
+    return _decodeReply(name, reply, () => reply)!;
   }
 }
 
@@ -1077,16 +1081,25 @@ final class _WindowsConnection implements UsbDeviceConnection {
   @override
   Future<void> claimInterface(UsbInterface intf, {bool force = false}) async {
     const operation = _Operation.claim;
-    if (force) unsupportedWindowsFeature(operation.publicName);
+    final name = operation.publicName;
+    if (force) unsupportedWindowsFeature(name);
     final reply = await _interfaceOperation(operation, intf);
-    _requireSuccess(
-      operation,
-      reply,
-      reply.win32Error == null
-          ? 'Could not claim the Windows USB interface'
-          : 'Could not claim the Windows USB interface. '
-              'The source identifies the last failed Win32 probe.',
-      type: UsbErrorType.other,
+    if (reply.value != 0) return;
+    const failed = 'Could not claim the Windows USB interface';
+    if (reply.win32Error case final code?) {
+      throw _WindowsSession._nativeFailure(
+        name,
+        'Connection::Claim/last failed probe/${reply.errorSource!}',
+        '$failed. The diagnostic is from the last failed Win32 probe.',
+        value: code,
+        type: UsbErrorType.other,
+      );
+    }
+    final data = reply.data;
+    throw _WindowsSession._nativeFailure(
+      name,
+      reply.errorSource ?? 'Connection::Claim/false result',
+      data == null ? failed : utf8.decode(data, allowMalformed: true),
     );
   }
 
@@ -1312,16 +1325,12 @@ final class _WindowsConnection implements UsbDeviceConnection {
     UsbEndpoint? endpoint,
     int policyType,
   ) async {
-    const operation = _Operation.getPipePolicy;
-    final reply = await _pipe(operation, intf, endpoint, policyType: policyType);
-    if (reply.status == _WindowsSession._absent) {
-      throw _WindowsSession._nativeFailure(
-        operation.publicName,
-        reply.errorSource ?? 'null result',
-        'Could not read the WinUSB pipe policy',
-        value: reply.win32Error ?? 0,
-      );
-    }
+    final reply = await _pipe(
+      _Operation.getPipePolicy,
+      intf,
+      endpoint,
+      policyType: policyType,
+    );
     return reply.data ?? Uint8List(0);
   }
 }

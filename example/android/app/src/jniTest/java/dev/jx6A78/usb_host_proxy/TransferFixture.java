@@ -333,8 +333,9 @@ public final class TransferFixture {
     }
 
     private static int rejectSetup() {
-        throw new IllegalArgumentException("invalid setup",
-                new IllegalStateException("fixture rejected the setup packet"));
+        NumberFormatException error = new NumberFormatException("invalid setup");
+        error.initCause(new IllegalStateException("fixture rejected the setup packet"));
+        throw error;
     }
 
     private static void check(boolean condition) {

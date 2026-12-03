@@ -197,17 +197,23 @@ revive an old object. Objects from another engine or implementation are rejected
 
 USB operations report known failures as `UsbException`, which implements Dart's
 `Exception`. Use `type` to distinguish `argument`, `range`, `state`,
-`unsupported`, `timeout` and `other`. `message` carries diagnostics, including
-the available Java exception details.
+`unsupported`, `timeout` and `other`. The category can come from Dart
+validation or a structured report from the backend. `message` carries the
+available diagnostic detail.
 
-`source` identifies the operation and the origin of `value`. A false or null
-failure without a native code uses zero. A negative native return preserves its
-value when the backend provides no separate diagnostic. Win32 and Configuration
-Manager errors carry their original codes. For example,
+Read `value` together with `source`. It can hold a rejected argument, a native
+return value, a backend status or an original Win32 or Configuration Manager
+code. Failures without a number, including bare false and null results, use
+zero. For example,
 `UsbDeviceConnection.getDescriptor/Windows/WinUsb_GetDescriptor/GetLastError`
 identifies a Win32 code. If a failed transfer provides a byte count, `value`
-holds the count, `source` ends in `/bytes transferred`, and `message` includes
-the available native code. Unexpected implementation errors propagate directly.
+holds the count, including zero, and `message` includes the available native
+code. The source ends in `/bytes transferred`.
+
+For a translated Java exception, `source` names the concrete throwable class
+and `message` includes its stack trace. For a Windows interface claim, a
+`/last failed probe/` segment marks a Win32 diagnostic from the search for the
+function. Unexpected implementation errors propagate directly.
 
 Permission checks and decisions, `isWinUsbSupported()` and `UsbRequest.cancel()`
 can return false. Optional information such as serial strings, raw descriptors

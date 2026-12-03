@@ -223,8 +223,10 @@ rejects closing or reinitializing a request while its transfer is still
 pending in Java, including after successful cancellation. Closing an idle
 binding frees the old handle before a new initialization. If the session has
 ended while an idle handle is still present, request close reports `UsbErrorType.state`.
-When framework initialization fails, Dart reports `UsbException` and exposes no
-endpoint for that binding.
+When framework initialization returns false, Java releases the rejected handle
+and sends null. Dart reports the framework's false result with `value: 0` and
+exposes no endpoint for that binding. A Java exception while closing the old
+binding during reinitialization identifies `UsbHostProxy.Request.close`.
 AOSP assigns `mEndpoint` before the native call, so the Java getter can behave differently.
 [AOSP initialization](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/hardware/usb/UsbRequest.java#102)
 
@@ -286,10 +288,12 @@ the incoming callback argument is released.
 
 JNI surfaces Java exceptions as `JThrowable`. For worker failures, `_call`
 rethrows the original `Throwable` on the calling JNI thread and releases the
-callback argument after delivery. Dart translates known Java exception classes
-using JNI type checks and includes the Java class, message and stack trace with
-causes and suppressed exceptions in the diagnostics. Dart releases each JNI
-exception reference it translates. Unexpected throwables propagate as `JThrowable`.
+callback argument after delivery. Dart uses JNI subtype checks to classify known
+throwables. `source` names the concrete Java class, and includes the JNI entry
+point for operations with distinct native steps, such as validating an open
+result or closing a request before rebinding. `message` contains the Java stack
+trace with causes and suppressed exceptions. Dart releases each JNI exception
+reference it translates. Unexpected throwables propagate as `JThrowable`.
 `Call.finish()` settles a callback once and reports whether it invoked the
 listener without a Java exception. Dart delivery is asynchronous.
 

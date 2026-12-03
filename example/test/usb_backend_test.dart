@@ -11,13 +11,13 @@ void main() {
         'UsbDeviceConnection.getDescriptor/Windows/WinUsb_GetDescriptor/GetLastError';
     const error = UsbException(
       'Could not read the WinUSB descriptor',
-      type: UsbErrorType.other,
+      type: UsbErrorType.range,
       source: source,
       value: 122,
     );
     expect(error, isA<Exception>());
     expect(error, isNot(isA<Error>()));
-    expect(error.type, UsbErrorType.other);
+    expect(error.type, UsbErrorType.range);
     expect(error.message, 'Could not read the WinUSB descriptor');
     expect(error.value, 122);
     expect(error.source, source);

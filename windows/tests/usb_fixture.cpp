@@ -26,7 +26,7 @@ std::vector<std::wstring> present{kDevicePath};
 std::mutex topology_mutex;
 std::wstring function_path;
 std::wstring second_function_path, other_function_path;
-uint8_t active_configuration = 1;
+std::optional<uint8_t> active_configuration = uint8_t{1};
 std::atomic<int> opened_functions{0}, frees{0}, bindings_checked{0};
 int last_alternate = -1;
 std::promise<void>* alternate_entered = nullptr;
@@ -371,6 +371,10 @@ BOOL __stdcall WinUsb_GetDescriptor(WINUSB_INTERFACE_HANDLE handle, UCHAR type, 
   if (descriptor_entered) {
     descriptor_entered->set_value();
     descriptor_resume.wait();
+  }
+  if (type == 0xff && index == 0xfe && length == 4) {
+    *size = 5;  // Simulate a driver reporting more bytes than fit in the buffer.
+    return TRUE;
   }
   const uint8_t bytes[] = {type, index, static_cast<uint8_t>(language),
                            static_cast<uint8_t>(language >> 8),

@@ -21,7 +21,17 @@ import 'bindings.g.dart' as j;
 /// Consumes a temporary Java string reference and preserves native null.
 String? _string(JString? value) => value?.toDartString(releaseOriginal: true);
 
-T _jni<T>(String operation, T Function() invoke) {
+String _javaClassName(JThrowable error) {
+  return JClass.forName('java.lang.Class').use((metaClass) {
+    final getName = metaClass.instanceMethodId('getName', '()Ljava/lang/String;');
+    return error.jClass.use((type) {
+      final name = getName.call(type, JString.type, []);
+      return name.toDartString(releaseOriginal: true);
+    });
+  });
+}
+
+T _jni<T>(String operation, T Function() invoke, {String? entryPoint}) {
   try {
     return invoke();
   } on JThrowable catch (error, stack) {
@@ -38,12 +48,14 @@ T _jni<T>(String operation, T Function() invoke) {
     };
     for (final entry in types.entries) {
       if (JClass.forName(entry.key).use(error.isInstanceOf)) {
-        final failure = UsbException(
-          error.toString(),
-          type: entry.value,
-          source: '$operation/Android/${entry.key}',
+        final origin = entryPoint == null ? '' : '$entryPoint/';
+        final failure = error.use(
+          (error) => UsbException(
+            error.toString(),
+            type: entry.value,
+            source: '$operation/Android/$origin${_javaClassName(error)}',
+          ),
         );
-        error.release();
         Error.throwWithStackTrace(failure, stack);
       }
     }
@@ -60,8 +72,9 @@ T _jni<T>(String operation, T Function() invoke) {
 Future<T> _call<T>(
   String operation,
   void Function(j.UsbHostProxy$Completion) start,
-  T Function(JObject?) decode,
-) {
+  T Function(JObject?) decode, {
+  String? entryPoint,
+}) {
   final result = Completer<T>();
   final callback = j.UsbHostProxy$Completion.implement(
     j.$UsbHostProxy$Completion(
@@ -78,7 +91,11 @@ Future<T> _call<T>(
       },
       failure: (error) {
         try {
-          _jni(operation, () => j.UsbHostProxy.rethrowError(error));
+          _jni(
+            operation,
+            () => j.UsbHostProxy.rethrowError(error),
+            entryPoint: entryPoint,
+          );
         } catch (failure, stack) {
           if (!result.isCompleted) result.completeError(failure, stack);
         } finally {
@@ -88,7 +105,7 @@ Future<T> _call<T>(
     ),
   );
   try {
-    _jni(operation, () => start(callback));
+    _jni(operation, () => start(callback), entryPoint: entryPoint);
   } catch (error, stack) {
     if (!result.isCompleted) result.completeError(error, stack);
   } finally {
@@ -211,7 +228,11 @@ final class AndroidUsb {
   }
 
   j.UsbHostProxy$Session _session(String operation) =>
-      _jni(operation, () => _reference) ??
+      _jni(
+        operation,
+        () => _reference,
+        entryPoint: 'UsbHostProxy session binding',
+      ) ??
       (throw UsbException(
         'USB session has ended',
         type: UsbErrorType.state,
@@ -245,12 +266,20 @@ final class AndroidUsb {
 
   Stream<UsbDevice> get deviceAttached {
     // Bind on first event access; an ended stream stays closed.
-    _jni('UsbManager.deviceAttached', () => _reference);
+    _jni(
+      'UsbManager.deviceAttached',
+      () => _reference,
+      entryPoint: 'UsbHostProxy session binding',
+    );
     return _attached.stream;
   }
 
   Stream<UsbDevice> get deviceDetached {
-    _jni('UsbManager.deviceDetached', () => _reference);
+    _jni(
+      'UsbManager.deviceDetached',
+      () => _reference,
+      entryPoint: 'UsbHostProxy session binding',
+    );
     return _detached.stream;
   }
 
@@ -344,7 +373,11 @@ final class AndroidUsb {
         }
         final native = value.as(j.UsbHostProxy$Connection.type);
         try {
-          _jni(operation, native.checkResult);
+          _jni(
+            operation,
+            native.checkResult,
+            entryPoint: 'UsbHostProxy.Connection.checkResult',
+          );
           return _AndroidConnection(native);
         } catch (_) {
           native.release();
@@ -644,12 +677,14 @@ final class AndroidUsbRequest {
         (callback) =>
             connection.native.initializeRequest(endpoint.native, callback),
         (value) => value?.as(j.UsbHostProxy$Request.type),
+        entryPoint: 'UsbHostProxy.Connection.initializeRequest',
       );
       if (native == null) {
+        // The proxy returns null after the framework declines initialization.
         throw const UsbException(
           'Android could not initialize the USB request',
           type: UsbErrorType.other,
-          source: '$operation/Android/null result',
+          source: '$operation/Android/framework/false result',
         );
       }
       _binding = (endpoint: endpoint, native: native);
@@ -734,7 +769,12 @@ final class AndroidUsbRequest {
   Future<void> _releaseBinding(String operation) async {
     final binding = _binding;
     if (binding == null) return;
-    await _call<void>(operation, binding.native.close, (_) {});
+    await _call<void>(
+      operation,
+      binding.native.close,
+      (_) {},
+      entryPoint: 'UsbHostProxy.Request.close',
+    );
     _binding = null;
     binding.native.release();
   }
@@ -930,8 +970,11 @@ final class _AndroidConnection implements UsbDeviceConnection {
       buffer,
       offset: offset,
       length: length,
-      input: _jni(operation, () => endpoint.native.direction) ==
-          UsbConstants.USB_DIR_IN,
+      input: _jni(
+        operation,
+        () => endpoint.native.direction,
+        entryPoint: 'UsbHostProxy.Endpoint.getDirection',
+      ) == UsbConstants.USB_DIR_IN,
       start: (bytes, callback) =>
           native.bulkTransfer(endpoint.native, bytes, timeout, callback),
     );

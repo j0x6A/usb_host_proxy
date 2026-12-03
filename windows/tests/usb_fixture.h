@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -20,7 +21,7 @@ inline constexpr wchar_t kUnavailablePath[] = L"\\\\?\\usb#no-snapshot";
 inline constexpr DWORD kAlternateFailure = 0xe0000225;
 
 extern std::wstring function_path, second_function_path, other_function_path;
-extern uint8_t active_configuration;
+extern std::optional<uint8_t> active_configuration;
 extern std::atomic<int> opened_functions, frees, bindings_checked;
 extern int last_alternate;
 extern std::promise<void>* alternate_entered;

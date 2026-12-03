@@ -165,16 +165,30 @@ void GroupedClaimsAndLifetime() {
         "Set alternate without a claim was accepted");
   Check(Call(session, 10, first, device + 10, 0, 0).status == Status::foreign,
         "An interface from another device was accepted");
-  Check(!Number(Call(session, 10, first, device, 1, 0)),
-        "An inactive configuration was claimable");
-  active_configuration = 0;
-  Check(!Number(Call(session, 10, first, device, 0, 1)),
-        "An unconfigured device was claimable");
-  active_configuration = 1;
+  const auto inactive = Call(session, 10, first, device, 1, 0);
+  Check(!Number(inactive) && inactive.error_source && std::string_view(inactive.error_source) ==
+            "Connection::Claim/inactive configuration/false result" &&
+        !inactive.data.empty() && !inactive.win32_error,
+        "An inactive configuration lost its claim diagnostic");
+  active_configuration = uint8_t{0};
+  const auto unconfigured = Call(session, 10, first, device, 0, 1);
+  Check(!Number(unconfigured) && unconfigured.error_source &&
+        std::string_view(unconfigured.error_source) ==
+            "Connection::Claim/inactive configuration/false result",
+        "An unconfigured device lost its claim diagnostic");
+  active_configuration = std::nullopt;
+  const auto unreadable = Call(session, 10, first, device, 0, 1);
+  Check(!Number(unreadable) && unreadable.error_source && std::string_view(unreadable.error_source) ==
+            "ReadActiveConfiguration/null result" && !unreadable.win32_error &&
+        opened_functions == 0,
+        "An unavailable configuration reached a WinUSB probe or lost its diagnostic");
+  active_configuration = uint8_t{1};
   Check(Number(Call(session, 10, first, device, 0, 1)) && opened_functions == 1,
         "An associated interface with a non-ordinal number was not claimed");
-  Check(!Number(Call(session, 10, second, device, 0, 0)),
-        "A separate connection could open a claimed function");
+  const auto exclusive = Call(session, 10, second, device, 0, 0);
+  Check(!Number(exclusive) && exclusive.win32_error == ERROR_SHARING_VIOLATION &&
+        exclusive.error_source && std::string_view(exclusive.error_source) == "CreateFileW/GetLastError",
+        "A separate connection lost the exclusive-open probe diagnostic");
   Check(Number(Call(session, 12, first, device, 0, 2)) && last_alternate == 7,
         "WinUSB did not receive the alternate setting value");
   Check(Number(Call(session, 19, first, device, 0, 1)) == 7,
@@ -429,9 +443,11 @@ void TransferRoutingAndDrain() {
         "EP0 policy did not use the already-open primary handle");
   auto unknown_policy = policy(0);
   unknown_policy.value = 0x80000000;
-  const auto absent = TakeReply(submit(Operation::get_pipe_policy, std::move(unknown_policy)));
-  Check(absent.status == Status::absent && absent.data.empty(),
-        "A native policy refusal did not remain absent");
+  const auto rejected = TakeReply(submit(Operation::get_pipe_policy, std::move(unknown_policy)));
+  Check(rejected.status == Status::native_error &&
+        rejected.value == ERROR_INVALID_PARAMETER &&
+        rejected.source == "WinUsb_GetPipePolicy/GetLastError" && !rejected.data.empty(),
+        "A native pipe policy failure lost its getter diagnostic");
 
   Check(Number(Call(*session, 10, connection, device, 0, 0)),
         "Could not claim the primary interface");

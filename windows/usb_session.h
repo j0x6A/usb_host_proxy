@@ -60,7 +60,7 @@ enum class Operation : int32_t {
 
 struct Reply {
   Status status = Status::ok;
-  // For native_error replies, value is the original code or zero if absent.
+  // For native_error replies, value is the diagnostic identified by error_source.
   int64_t value = 0;
   std::vector<uint8_t> data;
   const char* error_source = nullptr;

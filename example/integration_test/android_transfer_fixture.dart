@@ -60,7 +60,8 @@ final class AndroidTransferFixture {
 TypeMatcher<UsbException> androidError(String className) => isA<UsbException>()
     .having((error) => error.source, 'source', endsWith('/$className'))
     .having((error) => error.type, 'type', switch (className) {
-      'java.lang.IllegalArgumentException' => UsbErrorType.argument,
+      'java.lang.IllegalArgumentException' || 'java.lang.NumberFormatException' =>
+        UsbErrorType.argument,
       'java.lang.IllegalStateException' => UsbErrorType.state,
       'java.util.concurrent.TimeoutException' => UsbErrorType.timeout,
       _ => UsbErrorType.other,

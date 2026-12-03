@@ -226,7 +226,7 @@ void main() {
     expect(bytes, [1, 2, 3]);
     await expectAndroidError(
       control(4, null),
-      _illegalArgument,
+      'java.lang.NumberFormatException',
       message: 'invalid setup',
       javaFrame: 'TransferFixture.rejectSetup',
       cause: 'fixture rejected the setup packet',
@@ -301,7 +301,19 @@ void main() {
   ) async {
     final request = UsbRequest();
     await request.initialize(connection, input);
-    await expectLater(request.initialize(connection, unsupported), _throwsUsb(UsbErrorType.other));
+    await expectLater(
+      request.initialize(connection, unsupported),
+      throwsA(
+        isA<UsbException>()
+            .having((error) => error.type, 'type', UsbErrorType.other)
+            .having((error) => error.value, 'false result', 0)
+            .having(
+              (error) => error.source,
+              'source',
+              'UsbRequest.initialize/Android/framework/false result',
+            ),
+      ),
+    );
     expect(request.getEndpoint(), isNull);
     await expectLater(request.queue(null), _throwsUsb(UsbErrorType.state));
     await request.initialize(connection, output);
@@ -310,7 +322,16 @@ void main() {
     await request.queue(null);
     expect(await request.cancel(), isTrue);
     await expectAndroidError(request.close(), _illegalState);
-    await expectAndroidError(request.initialize(connection, input), _illegalState);
+    await expectLater(
+      request.initialize(connection, input),
+      throwsA(
+        androidError(_illegalState).having(
+          (error) => error.source,
+          'source',
+          'UsbRequest.initialize/Android/UsbHostProxy.Request.close/$_illegalState',
+        ),
+      ),
+    );
     expect(request.getEndpoint(), same(output));
     expect(await connection.requestWait(timeout: 0), same(request));
     expect(request.transferredLength, 0);
