@@ -6,8 +6,8 @@ import 'usb_endpoint.dart';
 /// Reading it neither claims the interface nor selects that alternate setting.
 /// Android views share their device's lifetime and Java clears the descriptor on
 /// invalidation. Windows views refer to the cached descriptor snapshot for the
-/// current attachment. After observed removal or session termination, reads fail
-/// with [StateError].
+/// current attachment. After observed removal or session termination, reads throw
+/// Java's `IllegalStateException` as `JThrowable` on Android and [StateError] on Windows.
 abstract class UsbInterface {
   /// Returns bAlternateSetting.
   int getAlternateSetting();

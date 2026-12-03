@@ -43,7 +43,8 @@ additional descriptor requests explicitly through `controlTransfer()`.
   `getEndpoint()` return null.
   `getClientData()` returns its current Dart value, `setClientData()` does
   nothing, and `close()` does nothing.
-- Windows-specific methods called on Android throw
+- Windows-only methods such as `UsbDevice.getSpeed()` and
+  `UsbDevice.isWinUsbSupported()` called on Android throw
   `UnsupportedError('Unsupported feature under Android')`.
 - `UsbAccessory` and Android Parcelable serialization are outside this API.
 
@@ -70,8 +71,7 @@ native handles within one logical connection.
 
 Permission methods, `force: true`, file descriptors and configuration selection
 throw `UnsupportedError('Unsupported feature under Windows x64')`.
-Claim the interface before calling `setInterface()` or it throws
-`StateError('Not possible before claimInterface under Windows x64')`.
+Claim the interface before calling `setInterface()` or it throws `StateError`.
 A claim also opens the WinUSB function for `getDescriptor()`,
 `getPowerPolicy()` and `setPowerPolicy()`.
 
@@ -190,7 +190,8 @@ device implementations return false.
 Views remain valid while that device stays in Android's observed list. Detach,
 observed absence or engine shutdown permanently invalidates every saved device,
 configuration, interface and endpoint view. Java clears their references to the
-original Android descriptors; subsequent reads/operations fail with `StateError`.
+original Android descriptors. Subsequent descriptor reads throw a `JThrowable`
+carrying Java's `IllegalStateException`.
 The device name, equality and Android-compatible hash remain usable.
 `toString()` reports that an invalidated descriptor is unavailable.
 Technical JNI references to these inert Java views may remain until Dart GC;
@@ -198,15 +199,36 @@ they retain no USB descriptor or open native connection after cleanup completes.
 Enumerate again for a new view after reconnecting. Equal names/hashes do not
 revive an old object. Objects from another engine or implementation are rejected.
 
+## Error handling
+
+`UsbException` implements Dart's `Exception`. Windows uses it for native
+failures reported across FFI. `message` contains diagnostic text. `value` is the
+original numeric error code when available. `source` gives the public operation,
+backend and known origin of the failure and its code. For example,
+`UsbDeviceConnection.getDescriptor/Windows/WinUsb_GetDescriptor/GetLastError`
+identifies a Win32 code returned by `GetLastError()`. A Configuration Manager
+code has `CM_Register_Notification/CONFIGRET` as its origin. When only the FFI
+entry point reports a failure, `source` identifies that entry point. A shared
+session bind records the public operation that started it.
+
+Windows inactive resources and missing claims throw `StateError`. Windows wait
+expiry throws Dart's `TimeoutException`. Windows session creation via Flutter
+can throw `PlatformException` with code `usb_session` and an available Win32
+number in `details`. See the [Windows backend guide](doc/windows_backend.md).
+
+Android propagates original Java failures as `JThrowable` from `package:jni`,
+including `IllegalArgumentException`, `IllegalStateException` and Java's
+`TimeoutException`. Callers can check the Java class with `isInstanceOf` and
+release the JNI reference with `release()` when finished with a caught throwable.
+Argument and range checks performed by Dart and unsupported methods continue to
+use standard Dart errors. Results such as `false`, `null` and negative transfer
+results retain their operation-specific meanings.
+
 ## Operation results and close
 
-Native true/false/null results remain results. Exceptions are not changed into
-false: Java argument failures become `ArgumentError`, state failures become
-`StateError`, and other Java exceptions retain their details.
-
 A result already completed by Java is preserved even if Dart receives it after
-detach. It reports the completed operation, not continued device availability.
-New native access through an invalidated view still fails with `StateError`.
+detach. New native access through an invalidated view fails with Java's
+`IllegalStateException`, returned as `JThrowable`.
 A non-null Open result is not adopted after invalidation; Java owns its cleanup.
 
 Claim, Release and setting selection go directly to Android. There is no local
@@ -294,10 +316,10 @@ On Android, each native waiter reserves one outstanding transfer on the connecti
 `timeout: 0` call checks immediately for an unreserved transfer and, if one
 exists, makes a single nonblocking Android call. A positive timeout includes
 the wait for a reservation. Android receives the remaining time in one call and
-defines the behavior for very large values. A timeout throws Dart
-`TimeoutException` and leaves outstanding transfers queued. An omitted timeout
-waits indefinitely until a completion, a native wait error (`null`) or connection
-shutdown.
+defines the behavior for very large values. A timeout throws a `JThrowable`
+carrying Java's `TimeoutException` and leaves outstanding transfers queued. An
+omitted timeout waits indefinitely until a completion, a native wait error
+(`null`) or connection shutdown.
 
 On Windows, `timeout: 0` polls the connection's completion queue. A positive
 timeout waits for results even if no transfer has yet been queued. Expiry
@@ -306,10 +328,11 @@ throws `TimeoutException` without canceling any transfer.
 `UsbRequest.cancel()` returns false for an unbound request or a released handle.
 On an open connection, wait for `requestWait()` to return the same request
 before queueing it again, reinitializing or closing it, including after
-successful cancellation. Earlier calls can fail with `StateError`. Android can
-accept them once the framework has received the completion, before it reaches
-Dart. Windows keeps the request busy until Dart handles the completion or
-discards it during connection cleanup. Reinitializing an idle request releases
+successful cancellation. While busy, Windows throws `StateError` and Java throws
+`IllegalStateException` on Android. Android can accept another call once the
+framework has received the completion, before it reaches Dart. Windows keeps the
+request busy until Dart handles the completion or discards it during connection
+cleanup. Reinitializing an idle request releases
 the previous handle first. After `initialize()` returns false, the plugin
 reports no binding through `getEndpoint()` and permits a retry.
 
@@ -406,20 +429,22 @@ and [Activity launch modes](https://developer.android.com/guide/topics/manifest/
 ## Tests and verification limits
 
 The Windows backend has native descriptor and session tests plus Flutter
-integration tests for discovery and session retirement. Native session tests
-substitute WinUSB functions and use Win32 overlapped I/O to check cancellation
-and deadlines. The Windows guide lists the commands and the USB hardware
-checks. [Windows verification](doc/windows_backend.md#verification)
+integration tests for discovery, FFI diagnostics, direct and queued transfers,
+connection state and device events. CTest runs each native session scenario in
+its own process. The fixture DLL uses production session and FFI code with
+synthetic USB devices. Native tests and the FFI fixture use Win32 overlapped
+I/O to exercise cancellation without a physical device. The Windows guide
+lists the commands and hardware checks. [Windows verification](doc/windows_backend.md#verification)
 
 | Area | Automated checks | Remaining JNI/device verification |
 | --- | --- | --- |
-| Discovery/events | Java tests cover views, name reuse, missing devices, deduplication, Activity intents and lifecycle. | Real list keys, callbacks and USB chooser behavior. |
-| Permissions | Java tests cover independent requests, out-of-order replies, grant/refusal, old views, session isolation, errors and caller-owned reply intents. | System dialogs, delivery to an app-supplied intent, device-class permissions and OEM behavior. |
+| Discovery/events | Java tests cover views, name reuse, missing devices, deduplication, Activity intents and lifecycle. JNI integration drives the registered receiver and checks delivery of attach, an invalidated detach and stream closure. | Real device broadcasts and USB chooser behavior. |
+| Permissions | Java tests cover independent requests, out-of-order replies, grant/refusal, old views, session isolation, errors and caller-owned reply intents. JNI integration checks that the original device and intent reach the framework mock exactly once. | System dialogs, delivery to an app-supplied intent, device-class permissions and OEM behavior. |
 | Connections/management | Java tests cover native results/errors, concurrent calls, close exclusion, late opens and cleanup. | Actual kernel/device behavior, settings and resource teardown. |
 | Descriptor getters/equality | Java tests cover descriptor reads, diagnostic strings and invalidation. Android integration tests cover oversized indexes and IDs at the JNI boundary. | Equality/hash and name/ID conversion on hardware. |
 | Resource ownership | Java tests check clearing every saved descriptor view, late child creation, event admission and native close. | Actual JNI finalization and cleanup on a device. |
 | Diagnostic UI | Widget tests cover selection, cleanup, late results, fixed layout, log colors/history/scrolling and Clear. | Physical-device interaction. |
-| Bulk/control transfers | Robolectric checks parameters, results, errors and close/detach. Android integration tests exercise Dart slices, JNI callbacks and worker lifecycle with mocked USB objects. | Transfer behavior, actual timeouts and unplug during I/O on USB hardware. |
+| Bulk/control transfers | Robolectric checks parameters, results, errors and close/detach. Android integration tests exercise Dart slices, original Java diagnostics and worker lifecycle with mocked USB objects. | Transfer behavior, actual timeouts and unplug during I/O on USB hardware. |
 | Queued requests | Robolectric checks concurrent waits, cancellation and cleanup order. Android integration tests cover object identity, buffer slices, reinitialization and close without a public wait. Desktop tests cover non-Android placeholders. | Real bulk and interrupt completions, cancellation and physical detach. |
 
 Robolectric runs against API 28, 31, 33 and 35. Desktop Flutter tests use fake

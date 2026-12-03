@@ -38,6 +38,7 @@ export 'src/usb_constants.dart' show UsbConstants;
 export 'src/usb_device.dart' show UsbDevice;
 export 'src/usb_device_connection.dart' show UsbDeviceConnection;
 export 'src/usb_endpoint.dart' show UsbEndpoint;
+export 'src/usb_exception.dart' show UsbException;
 export 'src/usb_interface.dart' show UsbInterface;
 export 'src/usb_manager.dart' show UsbManager;
 export 'src/usb_request.dart' show UsbRequest;

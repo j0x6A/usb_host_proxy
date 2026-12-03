@@ -3,8 +3,8 @@
 /// Describes an endpoint; it does not own an open connection or submit transfers.
 /// Android reads values from the framework descriptor through JNI. Windows reads
 /// the cached descriptor snapshot for the current attachment. Observed removal or
-/// session termination invalidates the view; subsequent reads fail with
-/// [StateError].
+/// session termination invalidates the view. Further reads throw Java's
+/// `IllegalStateException` as `JThrowable` on Android and [StateError] on Windows.
 abstract class UsbEndpoint {
   /// Returns bEndpointAddress, including its direction bit.
   int getAddress();

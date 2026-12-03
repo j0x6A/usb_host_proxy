@@ -92,8 +92,8 @@ class UsbManager {
   /// Android's result is returned for a still-valid descriptor view. Objects
   /// from another engine or implementation are rejected. The framework check runs
   /// synchronously despite this method returning a Future. Invalidated Android
-  /// views fail with [StateError]. Windows reports access at claim time and this
-  /// method throws [UnsupportedError].
+  /// views fail with Java's `IllegalStateException` as `JThrowable`.
+  /// Windows reports access at claim time and this method throws [UnsupportedError].
   Future<bool> hasPermission(UsbDevice device) async {
     if (Platform.isAndroid) return AndroidUsb.instance.hasPermission(device);
     if (Platform.isWindows) unsupportedWindowsFeature();
@@ -107,7 +107,8 @@ class UsbManager {
   /// false. Session termination completes pending requests with an error.
   /// Requests have no timeout.
   /// Another engine's device or a foreign implementation fails before native access.
-  /// Starting a new request with an invalidated device fails with [StateError].
+  /// Starting a new request with an invalidated device fails with Java's
+  /// `IllegalStateException` as `JThrowable`.
   /// A decision already completed by Java is preserved despite delayed delivery.
   /// Use [hasPermission] to check current access.
   /// On Windows, throws [UnsupportedError].
@@ -125,9 +126,9 @@ class UsbManager {
   /// delivers the decision to that intent. This future completes when the
   /// framework call returns. The caller owns the intent and its JNI
   /// reference. The plugin does not cancel the intent or receive its reply.
-  /// A different Java object fails with [ArgumentError].
+  /// A different Java object fails with Java's `IllegalArgumentException`.
   /// An invalidated device or a session ending during submission can fail the
-  /// future with [StateError].
+  /// future with Java's `IllegalStateException`. Both are delivered as `JThrowable`.
   /// On Windows, throws [UnsupportedError].
   Future<void> requestPermissionWithPendingIntent(
     UsbDevice device,
@@ -146,8 +147,9 @@ class UsbManager {
   /// Opens [device], or returns null if it cannot be opened.
   ///
   /// Does not request permission implicitly. Android exceptions are propagated.
-  /// Opening an invalidated device view fails with [StateError]. A device from
-  /// another engine or implementation fails with [ArgumentError].
+  /// Opening an invalidated device view fails with Java's `IllegalStateException`
+  /// as `JThrowable` on Android and [StateError] on Windows. Passing a device
+  /// from an unsupported implementation throws [ArgumentError] in Dart.
   /// On Android, observed detach invalidates pending opens and closes any late
   /// native connection. Windows validates the attachment when creating an
   /// independent logical connection. Native function access starts with

@@ -14,7 +14,8 @@ import 'windows/windows_usb.dart';
 /// After [queue] succeeds, wait for [UsbDeviceConnection.requestWait] to return
 /// this request before queueing it again, reinitializing or closing it. Closing
 /// the connection can also discard an outstanding transfer. Earlier calls can
-/// fail with [StateError]. Android can make the request available after its
+/// fail with Java's `IllegalStateException` as `JThrowable` on Android and
+/// [StateError] on Windows. Android can make the request available after its
 /// native wait has received the completion, before Dart delivers it. Windows
 /// keeps it busy until Dart handles the completion or discards it.
 class UsbRequest {
@@ -53,8 +54,8 @@ class UsbRequest {
   /// Initializes this request for [endpoint] on [connection].
   ///
   /// Rebinding an idle request releases the old handle first. A false result
-  /// leaves the request unbound. Rebinding a busy request fails with
-  /// [StateError] and leaves the binding intact.
+  /// leaves the request unbound. A failed attempt to rebind a busy request
+  /// leaves the binding intact.
   /// On Windows, the endpoint's interface must be claimed before [queue].
   Future<bool> initialize(
     UsbDeviceConnection connection,
@@ -91,8 +92,8 @@ class UsbRequest {
 
   /// Releases request resources.
   ///
-  /// A busy request fails with [StateError], including after [cancel]. Receive
-  /// the completion before retrying, or close the whole connection.
+  /// Closing a busy request fails, including after [cancel]. Receive the
+  /// completion before retrying, or close the whole connection.
   /// Closing an unbound or already closed request succeeds.
   Future<void> close() async {
     await (_windows?.close() ?? _android?.close());

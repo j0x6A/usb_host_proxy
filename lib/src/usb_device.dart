@@ -11,10 +11,11 @@ import 'windows/windows_usb.dart';
 /// present. Observed detach/absence or session termination clears those references.
 /// Windows views refer to the session's attachment snapshot, which is invalidated
 /// on observed removal or session termination. In either backend, every saved
-/// device/configuration/interface/endpoint view then fails descriptor access with
-/// [StateError]; the name, equality and hash remain available, and `toString()`
-/// uses an unavailable summary. Dart may retain JNI references to inert Android
-/// views until GC; they hold no USB descriptor after invalidation.
+/// device/configuration/interface/endpoint view then fails descriptor access.
+/// Android throws a `JThrowable` carrying Java's `IllegalStateException` and
+/// Windows throws [StateError]. The name, equality and hash remain available.
+/// `toString()` uses an unavailable summary. Dart may retain JNI references to
+/// inert Android views until GC. These views hold no USB descriptor after invalidation.
 /// A name or platform ID is not a persistent hardware identity and may be reused.
 ///
 /// Android adapters preserve Android's name-based equality and Java name hash:
@@ -84,7 +85,8 @@ abstract class UsbDevice {
   /// The value is a `USB_DEVICE_SPEED` code from `UsbConstants`. SuperSpeed
   /// includes higher speeds when the hub reports them. This cached getter does
   /// not require a WinUSB driver, a connection, or an interface claim.
-  /// Throws [StateError] if the hub snapshot is unavailable or invalidated.
+  /// Throws `UsbException` if the hub snapshot is unavailable, or [StateError]
+  /// if the view was invalidated.
   /// On Android, throws [UnsupportedError].
   int getSpeed();
 

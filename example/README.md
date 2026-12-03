@@ -31,11 +31,41 @@ flutter test --no-pub -d windows integration_test/usb_windows_test.dart
 flutter test --no-pub -d windows integration_test/usb_windows_session_test.dart
 ```
 
-The smoke test runs discovery and, when a device is present, reads its metadata
-and opens and closes two logical connections. The session test replaces a live
-session and checks that both device event streams close. WinUSB claim,
-alternate-setting selection and physical detach require separate hardware
-verification.
+The smoke test checks discovery even on an empty host and rejects synthetic
+device paths from the fixture DLL. The metadata case runs when
+`USB_HOST_PROXY_TEST_DEVICE` contains the exact discovery path of a known
+device with complete raw descriptors. The session test checks that replacing
+the session closes both device event streams.
+
+### Windows FFI fixture
+
+Run these commands from `example/` in a separate working copy. The opt-in
+build uses the usual Flutter runner and plugin exports with synthetic discovery,
+WinUSB and notification registration. No USB device is needed.
+
+```powershell
+flutter pub get
+$env:USB_HOST_PROXY_FFI_TEST = 'true'
+try {
+    flutter test --no-pub -d windows integration_test/usb_windows_ffi_test.dart
+    flutter test --no-pub -d windows integration_test/usb_windows_session_test.dart
+    $env:USB_HOST_PROXY_FFI_BIND_FAILURE = 'true'
+    flutter test --no-pub -d windows integration_test/usb_windows_ffi_test.dart
+} finally {
+    Remove-Item Env:USB_HOST_PROXY_FFI_BIND_FAILURE -ErrorAction SilentlyContinue
+    Remove-Item Env:USB_HOST_PROXY_FFI_TEST
+}
+```
+
+The FFI tests check synchronous and asynchronous diagnostics, connection
+contracts, and direct bulk and control transfers in both directions. The
+WinUSB stub verifies the complete SETUP packet and the OUT bytes. A Win32
+named pipe holds reads pending so the tests can force completion order, cancel
+requests, and check that close and detach discard pending and unreceived
+results. The fixture injects Configuration Manager callbacks to exercise both
+public device streams. The separate bind failure invocation checks the
+Configuration Manager error code. Physical notifications, WinUSB binding and
+driver I/O still require hardware.
 
 ## Android
 
@@ -87,10 +117,13 @@ deduplication/lifecycle handling. Neither selects a device or interface in the U
 1. Connect supported USB hardware. Discovery runs at startup, after attach and
    detach events, and when you press **Refresh devices**. On Android, refresh
    also rechecks the selected device's permission when no operation is pending.
+   On Windows, a successful refresh retries interface enumeration when the
+   selected device's interface list is empty.
 2. Both dropdowns initially select **None**. Select a device to see its name,
    VID/PID, product/manufacturer and descriptor tree: configurations, interface
-   alternate settings and endpoints. The tree displays descriptors. The WinUSB
-   binding field is available on Windows.
+   alternate settings and endpoints. Read errors appear in the affected row or
+   branch alongside the available descriptors. The WinUSB binding field is
+   available on Windows.
    Attach never selects a device. Device **None** clears selection and closes
    the previous connection through the public API. The interface remains None
    after device selection and Open; choose it explicitly before Claim/Release.
@@ -136,8 +169,9 @@ the outer list destroys and recreates offscreen panels with unchanged data.
 The raw text's internal scroll has a separate key so it cannot overwrite the
 raw panel's saved offset. Shorter contents can still clamp the restored position.
 
-Interface descriptor failures leave the selector, Force claim, Claim, Release and
-Set Interface controls visible and disable their callbacks.
+Failures while reading the interface selector's options leave the selector,
+Force claim, Claim, Release and Set Interface controls visible with their
+callbacks disabled.
 
 The console is oldest-first on a dark background with monospace text. Colors
 come from an explicit message category, never from matching words in its text:
@@ -183,7 +217,8 @@ selected attachment. Observed removal invalidates that view. On Windows, detach
 matches the attachment by equality. On Android, the screen uses descriptor
 validity to distinguish an old detach from a live same-name selection. A
 refresh also clears an absent or invalid selection, even during an active
-operation. A `StateError` during an Android permission check clears selection.
+operation. A Java `IllegalStateException` during an Android permission check
+clears selection.
 
 One user operation runs at a time; cleanup also blocks new USB operations until
 it finishes. Discovery and device selection remain available. A pending permission
@@ -256,14 +291,18 @@ flutter pub get
 $env:USB_HOST_PROXY_JNI_TEST = 'true'
 try {
     flutter test --no-pub -d emulator-5554 integration_test/usb_transfer_test.dart
+    flutter test --no-pub -d emulator-5554 integration_test/usb_android_session_test.dart
 } finally {
     Remove-Item Env:USB_HOST_PROXY_JNI_TEST
 }
 ```
 
 The environment flag includes the Java fixture and Mockito in the debug test
-build. The suite exercises bulk, control and queued transfers through Dart/JNI
-with mocked Android USB objects. On real USB hardware, verify bulk and interrupt
+build. The suites exercise bulk, control and queued transfers, original Java
+diagnostics, and session shutdown through Dart/JNI with mocked Android USB
+objects. They also check that the caller's device and PendingIntent reach the
+framework mock and that simulated USB intents reach both public streams
+through the registered receiver. On real USB hardware, verify bulk and interrupt
 requests, cancel followed by receiving the result, and connection close and
 physical unplug with queued requests and no public wait.
 
@@ -278,7 +317,8 @@ does not request those automatically. See the [plugin README](../README.md) for 
 For device-removal cleanup, also verify with a small caller using the public API:
 
 1. Retain a device, configuration, interface and endpoint, then unplug or disable
-   the device's USB port. Their descriptor getters must fail with `StateError`.
+   the device's USB port. Their descriptor getters must throw a `JThrowable`
+   carrying Java's `IllegalStateException`.
 2. The removed device's name, equality and hash must remain usable. Its detach
    payload must allow reading the name without accessing any other descriptor.
 3. Repeat without subscribing to device streams. Enumeration must return an

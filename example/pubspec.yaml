@@ -1,7 +1,7 @@
 name: usb_host_proxy_example
 description: Manual Android and Windows USB Host diagnostics through the public usb_host_proxy API.
 publish_to: none
-version: 0.6.0
+version: 0.7.0
 
 environment:
   sdk: '>=3.13.5 <4.0.0'
@@ -10,6 +10,7 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  jni: ^1.1.0
   usb_host_proxy:
     path: ../
 
@@ -18,7 +19,6 @@ dev_dependencies:
     sdk: flutter
   integration_test:
     sdk: flutter
-  jni: ^1.1.0
   flutter_lints: ^6.0.0
 
 flutter:

@@ -1,26 +1,25 @@
-import 'dart:async';
 import 'dart:typed_data';
-import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:jni/jni.dart';
 import 'package:usb_host_proxy/usb_host_proxy.dart';
 
+import 'android_transfer_fixture.dart';
+
+const _illegalArgument = 'java.lang.IllegalArgumentException';
+const _illegalState = 'java.lang.IllegalStateException';
+const _timeout = 'java.util.concurrent.TimeoutException';
+
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
   final manager = UsbManager();
-  late JClass fixture;
-  late int engineId;
+  late AndroidTransferFixture fixture;
   late UsbDeviceConnection connection;
   late UsbEndpoint input;
   late UsbEndpoint output;
   late UsbEndpoint unsupported;
-  const deadline = Duration(seconds: 5);
-
-  void fixtureAction(String method) {
-    fixture.staticMethodId(method, '()V').call(fixture, jvoid.type, []);
-  }
+  const deadline = androidFixtureDeadline;
 
   Future<int> control(
     int request,
@@ -40,33 +39,12 @@ void main() {
     timeout: timeout,
   );
 
-  Future<void> waitForBulkEntry() async {
-    final method = fixture.staticMethodId('transferEntered', '()Z');
-    final elapsed = Stopwatch()..start();
-    while (!method.call(fixture, jboolean.type, [])) {
-      if (elapsed.elapsed >= deadline) {
-        fail('Bulk transfer did not reach Android');
-      }
-      await Future<void>.delayed(const Duration(milliseconds: 10));
-    }
-  }
-
   setUpAll(() {
-    fixture = JClass.forName('dev.jx6A78.usb_host_proxy.TransferFixture');
-    addTearDown(fixture.release);
-    engineId = PlatformDispatcher.instance.engineId!;
-    fixture.staticMethodId('install', '(J)V').call(fixture, jvoid.type, [
-      engineId,
-    ]);
-    addTearDown(() {
-      fixture.staticMethodId('dispose', '(J)V').call(fixture, jvoid.type, [
-        engineId,
-      ]);
-    });
+    fixture = AndroidTransferFixture();
   });
 
   setUp(() async {
-    fixtureAction('prepare');
+    fixture.action('prepare');
     final device = (await manager.getDeviceList()).values.single;
     final intf = device.getInterface(0);
     input = intf.getEndpoint(0);
@@ -74,7 +52,7 @@ void main() {
     unsupported = intf.getEndpoint(2);
     connection = (await manager.openDevice(device))!;
     addTearDown(() async {
-      fixtureAction('resumeTransfer');
+      fixture.action('resumeTransfer');
       await connection.close().timeout(deadline);
     });
   });
@@ -98,9 +76,7 @@ void main() {
     );
   });
 
-  testWidgets('permission submission and WinUSB options on Android', (
-    _,
-  ) async {
+  testWidgets('permission submission and WinUSB options on Android', (_) async {
     final device = (await manager.getDeviceList()).values.single;
     final intf = device.getInterface(0);
     final unsupported = throwsA(
@@ -110,14 +86,23 @@ void main() {
         'Unsupported feature under Android',
       ),
     );
-    final intent = fixture
-        .staticMethodId('permissionIntent', '()Landroid/app/PendingIntent;')
-        .call(fixture, JObject.type, []);
+    final intent = fixture.permissionIntent();
     addTearDown(intent.release);
     await manager.requestPermissionWithPendingIntent(device, intent);
-    await expectLater(
-      manager.requestPermissionWithPendingIntent(device, fixture),
-      throwsArgumentError,
+    final wrongIntent = 'not a PendingIntent'.toJString();
+    addTearDown(wrongIntent.release);
+    await expectJavaError(
+      manager.requestPermissionWithPendingIntent(device, wrongIntent),
+      _illegalArgument,
+    );
+    fixture.verifyPermissionSubmission(intent);
+    fixture.action('grantNextPermission');
+    expect(
+      await manager.requestPermission(device).timeout(
+        deadline,
+        onTimeout: () => fail('JNI permission request exceeded the test deadline'),
+      ),
+      isTrue,
     );
     expect(device.getSpeed, unsupported);
     await expectLater(
@@ -157,6 +142,18 @@ void main() {
       ),
       unsupported,
     );
+  });
+
+  testWidgets('claimInterface forwards the original interface and force flag', (
+    _,
+  ) async {
+    final device = (await manager.getDeviceList()).values.single;
+    final intf = device.getInterface(0);
+    expect(
+      await connection.claimInterface(intf, force: true).timeout(deadline),
+      isTrue,
+    );
+    expect(fixture.count('forcedClaimCount'), 1);
   });
 
   testWidgets('bulk and control copy only the received prefix of a view', (
@@ -224,20 +221,18 @@ void main() {
     final bytes = Uint8List.fromList([1, 2, 3]);
     expect(await control(6, bytes, type: 0xc0, timeout: 95), -7);
     expect(bytes, [1, 2, 3]);
-    await expectLater(control(4, null), throwsArgumentError);
-    try {
-      await control(5, null);
-      fail('Expected an Android SecurityException');
-    } on JThrowable catch (error) {
-      try {
-        expect(error.message, contains('USB access denied'));
-        JClass.forName('java.lang.SecurityException').use((type) {
-          expect(error.isInstanceOf(type), isTrue);
-        });
-      } finally {
-        error.release();
-      }
-    }
+    await expectJavaError(
+      control(4, null),
+      _illegalArgument,
+      message: 'invalid setup',
+      javaFrame: 'TransferFixture.rejectSetup',
+      cause: 'fixture rejected the setup packet',
+    );
+    await expectJavaError(
+      control(5, null),
+      'java.lang.SecurityException',
+      message: 'USB access denied',
+    );
   });
 
   testWidgets(
@@ -314,8 +309,8 @@ void main() {
 
     expect(await request.queue(null), isTrue);
     expect(await request.cancel(), isTrue);
-    await expectLater(request.close(), throwsStateError);
-    await expectLater(request.initialize(connection, input), throwsStateError);
+    await expectJavaError(request.close(), _illegalState);
+    await expectJavaError(request.initialize(connection, input), _illegalState);
     expect(request.getEndpoint(), same(output));
     expect(await connection.requestWait(timeout: 0), same(request));
     expect(request.transferredLength, 0);
@@ -356,18 +351,25 @@ void main() {
         connection.requestWait(timeout: -1),
         throwsArgumentError,
       );
-      await expectLater(
-        connection.requestWait(timeout: 0),
-        throwsA(isA<TimeoutException>()),
-      );
-      await expectLater(
-        connection.requestWait(timeout: 20),
-        throwsA(isA<TimeoutException>()),
-      );
+      for (final timeout in [0, 20]) {
+        await expectJavaError(
+          connection.requestWait(timeout: timeout).timeout(
+            deadline,
+            onTimeout: () => fail('JNI requestWait exceeded the test deadline'),
+          ),
+          _timeout,
+        );
+      }
       expect(await request.queue(Uint8List(0).asUnmodifiableView()), isTrue);
-      fixtureAction('failNextWait');
+      fixture.action('failNextWait');
       expect(await connection.requestWait(timeout: 0), isNull);
-      expect(await connection.requestWait(timeout: 1000), same(request));
+      // The queued request is available immediately, so Java forwards the full budget.
+      const waitTimeout = 1000;
+      expect(
+        await connection.requestWait(timeout: waitTimeout).timeout(deadline),
+        same(request),
+      );
+      expect(fixture.lastTimedWaitTimeout, waitTimeout);
       expect(request.transferredLength, 0);
       await request.close();
     },
@@ -388,12 +390,18 @@ void main() {
     expect(await request.queue(null), isTrue);
     expect(await Future.any(waits).timeout(deadline), same(request));
     await connection.close().timeout(deadline);
-    expect(
-      await Future.wait(waits).timeout(deadline),
-      unorderedEquals([same(request), isA<StateError>()]),
-    );
-    final untimedWaitCount = fixture.staticMethodId('untimedWaitCount', '()I');
-    expect(untimedWaitCount.call(fixture, jint.type, []), 1);
+    final results = await Future.wait(waits).timeout(deadline);
+    try {
+      expect(
+        results,
+        unorderedEquals([same(request), javaError(_illegalState)]),
+      );
+    } finally {
+      for (final error in results.whereType<JThrowable>()) {
+        error.release();
+      }
+    }
+    expect(fixture.count('untimedWaitCount'), 1);
     await request.close();
   });
 
@@ -406,7 +414,7 @@ void main() {
         expect(await request.initialize(connection, input), isTrue);
         expect(await request.queue(target), isTrue);
         if (detach) {
-          fixtureAction('removeDevice');
+          fixture.action('removeDevice');
           expect(await manager.getDeviceList(), isEmpty);
         }
         await connection.close().timeout(deadline);
@@ -428,26 +436,26 @@ void main() {
       // are attributed to this transfer.
       final bulkCheck = expectLater(bulk, completion(0));
       try {
-        await waitForBulkEntry();
+        await fixture.waitForBulkEntry();
         expect(await control(3, null).timeout(deadline), 0);
 
         if (detach) {
-          fixtureAction('removeDevice');
+          fixture.action('removeDevice');
           expect(await manager.getDeviceList(), isEmpty);
-          await expectLater(
+          await expectJavaError(
             connection.bulkTransfer(input, null),
-            throwsStateError,
+            _illegalState,
           );
         }
         var closeCompleted = false;
         final closed = connection.close().then((_) => closeCompleted = true);
-        await expectLater(control(3, null), throwsStateError);
+        await expectJavaError(control(3, null), _illegalState);
         expect(closeCompleted, isFalse);
-        fixtureAction('resumeTransfer');
+        fixture.action('resumeTransfer');
         await bulkCheck.timeout(deadline);
         await closed.timeout(deadline);
       } finally {
-        fixtureAction('resumeTransfer');
+        fixture.action('resumeTransfer');
       }
     });
   }

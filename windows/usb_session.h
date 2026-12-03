@@ -5,6 +5,7 @@
 #include <cfgmgr32.h>
 
 #include <deque>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -59,11 +60,14 @@ enum class Operation : int32_t {
 
 struct Reply {
   Status status = Status::ok;
+  // For native_error replies, value is the original code or zero if absent.
   int64_t value = 0;
   std::vector<uint8_t> data;
+  const char* error_source = nullptr;
 };
 
-Reply Error(std::string_view message);
+DWORD Win32ErrorCode(const std::exception& error) noexcept;
+Reply ExceptionReply(const std::exception& error, const char* boundary);
 
 // Descriptor coordinates are ordinals. value carries USB setup fields, a
 // policy ID or a submission token. For get_descriptor, the low word is
@@ -82,12 +86,13 @@ class UsbSession : public std::enable_shared_from_this<UsbSession> {
   explicit UsbSession(std::shared_ptr<UsbSession> previous = nullptr);
   ~UsbSession();
 
-  // Bind, Submit, and End require a shared owner for the scheduled callback.
-  Status Bind(int64_t request, int64_t port);
+  // Bind, Submit, SubmitIo and End require a shared owner for scheduled work.
+  // A rejected thread pool submission fills the optional Win32 error output.
+  Status Bind(int64_t request, int64_t port, DWORD* win32_error = nullptr);
   Status Submit(int64_t request, Operation op, int64_t subject, int64_t related,
-                int32_t a, int32_t b);
+                int32_t a, int32_t b, DWORD* win32_error = nullptr);
   Status SubmitIo(int64_t request, Operation op, int64_t connection,
-                  IoArguments arguments);
+                  IoArguments arguments, DWORD* win32_error = nullptr);
   void End(bool notify);
   void Stop();
   Reply Call(Operation op, int64_t subject, int64_t related,
@@ -116,6 +121,7 @@ class UsbSession : public std::enable_shared_from_this<UsbSession> {
       void* context, PTP_WORK) noexcept;
   Status QueueLocked(int64_t request, Operation op, int64_t subject,
                      int64_t related, int32_t a, int32_t b,
+                     DWORD* win32_error,
                      std::optional<IoArguments> io = std::nullopt);
   std::shared_ptr<Connection> FindConnection(int64_t id);
   Reply Start();
@@ -127,6 +133,7 @@ class UsbSession : public std::enable_shared_from_this<UsbSession> {
   void Observe(std::wstring path, bool notify);
   void Emit(int kind, const DeviceState& device);
   void BeginClosingConnections(const DeviceState* device);
+  void FinishClosingConnections(const DeviceState* device);
   void Close(int64_t id, const std::shared_ptr<Connection>& connection);
   void RefreshDevices();
   Reply Open(int64_t id);

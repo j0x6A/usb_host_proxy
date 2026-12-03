@@ -6,6 +6,26 @@ import 'package:usb_host_proxy/src/android/android_usb.dart';
 import 'package:usb_host_proxy/usb_host_proxy.dart';
 
 void main() {
+  test('UsbException preserves the diagnostic source and native code', () {
+    const source =
+        'UsbDeviceConnection.getDescriptor/Windows/WinUsb_GetDescriptor/GetLastError';
+    const error = UsbException(
+      'Could not read the WinUSB descriptor',
+      source: source,
+      value: 122,
+    );
+    expect(error, isA<Exception>());
+    expect(error, isNot(isA<Error>()));
+    expect(error.message, 'Could not read the WinUSB descriptor');
+    expect(error.value, 122);
+    expect(error.source, source);
+    expect(
+      error.toString(),
+      allOf(contains(source), contains('122'), contains(error.message)),
+    );
+    expect(const UsbException('Unavailable', source: source).value, isNull);
+  });
+
   group('Fallbacks on platforms without a backend', () {
     test(
       'managers preserve empty streams and independent mutable lists',

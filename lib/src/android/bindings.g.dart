@@ -1483,69 +1483,6 @@ final class $UsbEndpoint$Type$ extends jni$_.JType<UsbEndpoint> {
   String get signature => r'Landroid/hardware/usb/UsbEndpoint;';
 }
 
-/// from: `java.lang.IllegalStateException`
-extension type IllegalStateException._(jni$_.JObject _$this)
-    implements RuntimeException {
-  static final _class = jni$_.JClass.forName(
-    r'java/lang/IllegalStateException',
-  );
-
-  /// The type which includes information such as the signature of this class.
-  static const jni$_.JType<IllegalStateException> type =
-      $IllegalStateException$Type$();
-}
-
-final class $IllegalStateException$Type$
-    extends jni$_.JType<IllegalStateException> {
-  @jni$_.internal
-  const $IllegalStateException$Type$();
-
-  @jni$_.internal
-  @core$_.override
-  String get signature => r'Ljava/lang/IllegalStateException;';
-}
-
-/// from: `java.lang.IllegalArgumentException`
-extension type IllegalArgumentException._(jni$_.JObject _$this)
-    implements RuntimeException {
-  static final _class = jni$_.JClass.forName(
-    r'java/lang/IllegalArgumentException',
-  );
-
-  /// The type which includes information such as the signature of this class.
-  static const jni$_.JType<IllegalArgumentException> type =
-      $IllegalArgumentException$Type$();
-}
-
-final class $IllegalArgumentException$Type$
-    extends jni$_.JType<IllegalArgumentException> {
-  @jni$_.internal
-  const $IllegalArgumentException$Type$();
-
-  @jni$_.internal
-  @core$_.override
-  String get signature => r'Ljava/lang/IllegalArgumentException;';
-}
-
-/// from: `java.util.concurrent.TimeoutException`
-extension type TimeoutException._(jni$_.JObject _$this) implements Exception {
-  static final _class = jni$_.JClass.forName(
-    r'java/util/concurrent/TimeoutException',
-  );
-
-  /// The type which includes information such as the signature of this class.
-  static const jni$_.JType<TimeoutException> type = $TimeoutException$Type$();
-}
-
-final class $TimeoutException$Type$ extends jni$_.JType<TimeoutException> {
-  @jni$_.internal
-  const $TimeoutException$Type$();
-
-  @jni$_.internal
-  @core$_.override
-  String get signature => r'Ljava/util/concurrent/TimeoutException;';
-}
-
 /// from: `dev.jx6A78.usb_host_proxy.UsbHostProxy`
 ///
 /// Android USB host management and transfers exposed to Dart through JNIgen.
@@ -4629,7 +4566,7 @@ extension UsbHostProxy$Completion$$Methods on UsbHostProxy$Completion {
 
   /// from: `public abstract void failure(java.lang.Throwable error)`
   ///
-  /// Delivers the original failure for translation on the Dart side.
+  /// Delivers the original Java failure.
   void failure(Throwable? error) {
     final _$$selfRef = reference;
     final _$error = error?.reference ?? jni$_.jNullReference;
@@ -4701,43 +4638,6 @@ final class $Parcelable$Type$ extends jni$_.JType<Parcelable> {
   @jni$_.internal
   @core$_.override
   String get signature => r'Landroid/os/Parcelable;';
-}
-
-/// from: `java.lang.RuntimeException`
-///
-/// WARNING: RuntimeException is a stub. To generate bindings for this class, include
-/// java.lang.RuntimeException in your config's classes list.
-///
-extension type RuntimeException._(jni$_.JObject _$this)
-    implements jni$_.JObject {
-  static const jni$_.JType<RuntimeException> type = $RuntimeException$Type$();
-}
-
-final class $RuntimeException$Type$ extends jni$_.JType<RuntimeException> {
-  @jni$_.internal
-  const $RuntimeException$Type$();
-
-  @jni$_.internal
-  @core$_.override
-  String get signature => r'Ljava/lang/RuntimeException;';
-}
-
-/// from: `java.lang.Exception`
-///
-/// WARNING: Exception is a stub. To generate bindings for this class, include
-/// java.lang.Exception in your config's classes list.
-///
-extension type Exception._(jni$_.JObject _$this) implements jni$_.JObject {
-  static const jni$_.JType<Exception> type = $Exception$Type$();
-}
-
-final class $Exception$Type$ extends jni$_.JType<Exception> {
-  @jni$_.internal
-  const $Exception$Type$();
-
-  @jni$_.internal
-  @core$_.override
-  String get signature => r'Ljava/lang/Exception;';
 }
 
 /// from: `java.lang.Throwable`

@@ -1,4 +1,5 @@
 #include "../usb_session.h"
+#include "usb_fixture.h"
 
 #include <winusb.h>
 #include <realtimeapiset.h>
@@ -13,6 +14,9 @@
 #include <future>
 #include <initializer_list>
 #include <iostream>
+#include <iterator>
+#include <map>
+#include <string_view>
 #include <thread>
 
 #include "dart_api_dl.h"
@@ -25,24 +29,7 @@ using usb_host_proxy::IoArguments;
 using usb_host_proxy::Status;
 using usb_host_proxy::UsbSession;
 
-constexpr wchar_t kDevicePath[] = L"\\\\?\\usb#physical";
-std::vector<std::wstring> present{kDevicePath};
-std::wstring function_path;
-uint8_t active_configuration = 1;
-int opened_functions = 0;
-int frees = 0;
-int bindings_checked = 0;
-int last_alternate = -1;
-std::promise<void>* alternate_entered = nullptr;
-std::shared_future<void> alternate_resume;
-std::promise<void>* descriptor_entered = nullptr;
-std::shared_future<void> descriptor_resume;
-
-void Check(bool condition, const char* message) {
-  if (condition) return;
-  std::cerr << message << '\n';
-  std::exit(1);
-}
+using namespace usb_fixture;
 
 Reply Call(UsbSession& session, int op, int64_t subject = 0,
            int64_t related = 0, int32_t a = 0, int32_t b = 0) {
@@ -54,63 +41,74 @@ int64_t Number(Reply reply) {
   return reply.value;
 }
 
-int64_t DeviceId(UsbSession& session) {
-  auto list = Call(session, 1);
-  Check(list.status == Status::ok && list.data.size() == 12 + sizeof(kDevicePath) /
-        sizeof(wchar_t) - 1, "Expected one discovered device");
-  uint64_t id = 0;
-  for (unsigned i = 0; i < 8; ++i) id |= uint64_t{list.data[i]} << (i * 8);
-  return static_cast<int64_t>(id);
+std::map<std::string, int64_t> Devices(const std::vector<uint8_t>& data) {
+  std::map<std::string, int64_t> result;
+  for (size_t offset = 0; offset < data.size();) {
+    Check(data.size() - offset >= 12, "Truncated device list header");
+    uint64_t id = 0;
+    uint32_t length = 0;
+    for (unsigned i = 0; i < 8; ++i) id |= uint64_t{data[offset + i]} << (i * 8);
+    for (unsigned i = 0; i < 4; ++i) length |= uint32_t{data[offset + 8 + i]} << (i * 8);
+    offset += 12;
+    Check(length <= data.size() - offset, "Truncated device path");
+    const std::string name(data.begin() + offset, data.begin() + offset + length);
+    Check(result.emplace(name, static_cast<int64_t>(id)).second, "Duplicate device path");
+    offset += length;
+  }
+  return result;
 }
 
-struct FakeHandle {
-  HANDLE file;
-  int number;
-  FakeHandle* primary = nullptr;
-  bool associated_open = false;
-  UCHAR alternate = 0;
-  UCHAR auto_suspend = 1;
-  ULONG suspend_delay = 5000;
-};
+int64_t DeviceId(UsbSession& session) {
+  const auto list = Call(session, 1);
+  const auto devices = Devices(list.data);
+  const auto found = devices.find(usb_host_proxy::DeviceName(kDevicePath));
+  Check(list.status == Status::ok && devices.size() == 1 && found != devices.end(),
+        "Expected one discovered device");
+  return found->second;
+}
 
 struct PostedReply {
   int64_t id;
   Status status;
   int64_t value, token;
   std::vector<uint8_t> data;
+  std::string source;
+  size_t sequence = 0;
+};
+struct DeviceEvent {
+  int64_t kind, id;
+  std::string name;
+  size_t sequence;
+  int freed;
 };
 std::mutex reply_mutex;
 std::condition_variable reply_ready;
 std::vector<PostedReply> replies;
-std::atomic<int> alternate_reads{0};
-std::atomic<DWORD> alternate_error{ERROR_SUCCESS};
-enum class ReadMode { inline_result, pending };
-std::atomic<ReadMode> read_mode{ReadMode::inline_result};
-struct PendingRead {
-  LPOVERLAPPED overlapped;
-  FakeHandle* handle;
-  UCHAR pipe;
-};
-std::mutex read_mutex;
-std::condition_variable read_ready;
-std::vector<PendingRead> reads;
-std::atomic<UCHAR> last_pipe{0};
-std::atomic<int> last_control_handle{-1};
-std::atomic<ULONG> ep0_timeout{5000};
-std::vector<uint8_t> last_write;
-
+std::vector<DeviceEvent> events;
+size_t message_sequence = 0;
 bool CaptureReply(Dart_Port_DL, Dart_CObject* message) {
   const auto fields = message->value.as_array.values;
-  if (fields[0]->value.as_int64 != 0) return true;
-  Check(message->value.as_array.length == 6, "Wrong native reply envelope");
+  const auto kind = fields[0]->value.as_int64;
+  if (kind == 1 || kind == 2) {
+    Check(message->value.as_array.length == 3, "Wrong device event envelope");
+    std::lock_guard lock(reply_mutex);
+    events.push_back({kind, fields[1]->value.as_int64, fields[2]->value.as_string,
+                      ++message_sequence, frees.load()});
+    reply_ready.notify_all();
+    return true;
+  }
+  if (kind != 0) return true;
+  Check(message->value.as_array.length == 7, "Wrong native reply envelope");
   PostedReply reply{fields[1]->value.as_int64,
                     static_cast<Status>(fields[2]->value.as_int64),
-                    fields[3]->value.as_int64, fields[5]->value.as_int64, {}};
+                    fields[3]->value.as_int64, fields[5]->value.as_int64, {}, {}};
   if (fields[4]->type == Dart_CObject_kTypedData) {
     const auto& data = fields[4]->value.as_typed_data;
     reply.data.assign(data.values, data.values + data.length);
   }
+  if (fields[6]->type == Dart_CObject_kString) reply.source = fields[6]->value.as_string;
   std::lock_guard lock(reply_mutex);
+  reply.sequence = ++message_sequence;
   replies.push_back(std::move(reply));
   reply_ready.notify_all();
   return true;
@@ -124,19 +122,24 @@ PostedReply TakeReply(int64_t id) {
   };
   Check(reply_ready.wait_for(lock, std::chrono::seconds(5),
                              [&] { return find() != replies.end(); }),
-        "No asynchronous USB reply");
+        ("No asynchronous USB reply for request " + std::to_string(id)).c_str());
   const auto it = find();
   auto reply = std::move(*it);
   replies.erase(it);
   return reply;
 }
 
-void AwaitReads(UCHAR pipe, std::ptrdiff_t count) {
-  std::unique_lock lock(read_mutex);
-  Check(read_ready.wait_for(lock, std::chrono::seconds(5), [&] {
-          return std::count_if(reads.begin(), reads.end(),
-                               [pipe](const auto& item) { return item.pipe == pipe; }) >= count;
-        }), "Read did not reach the native pipe");
+DeviceEvent AwaitEvent(int64_t kind, const std::string& path) {
+  std::unique_lock lock(reply_mutex);
+  const auto find = [&] {
+    return std::find_if(events.begin(), events.end(), [&](const auto& event) {
+      return event.kind == kind && event.name == path;
+    });
+  };
+  Check(reply_ready.wait_for(lock, std::chrono::seconds(5),
+                             [&] { return find() != events.end(); }),
+        ("Missing device event " + std::to_string(kind) + " for " + path).c_str());
+  return *find();
 }
 
 void GroupedClaimsAndLifetime() {
@@ -244,7 +247,6 @@ void DetachWhileAnOperationUsesTheHandle() {
 }
 
 void WinUsbDescriptorsAndPowerPolicies() {
-  Dart_PostCObject_DL = CaptureReply;
   const auto session = std::make_shared<UsbSession>();
   int64_t next = 1;
   Check(session->Bind(next, 1) == Status::ok && TakeReply(next).status == Status::ok,
@@ -274,10 +276,10 @@ void WinUsbDescriptorsAndPowerPolicies() {
     }
     return TakeReply(submit(Operation::set_power_policy, std::move(args)));
   };
-  const auto has_native_error = [](const PostedReply& reply, DWORD error) {
-    const std::string message(reply.data.begin(), reply.data.end());
+  const auto has_native_error = [](const PostedReply& reply, DWORD error, const char* source) {
     return reply.status == Status::native_error &&
-           message.find("Windows error " + std::to_string(error)) != std::string::npos;
+           reply.value == static_cast<int64_t>(error) && reply.source == source &&
+           !reply.data.empty();
   };
 
   const int prior_opens = opened_functions;
@@ -306,7 +308,7 @@ void WinUsbDescriptorsAndPowerPolicies() {
   const auto empty = TakeReply(descriptor(1, USB_DEVICE_DESCRIPTOR_TYPE, 0, 0, 0));
   Check(empty.status == Status::ok && empty.data.empty() &&
         has_native_error(TakeReply(descriptor(1, USB_DEVICE_DESCRIPTOR_TYPE, 0, 0, 1)),
-                         ERROR_INSUFFICIENT_BUFFER),
+                         ERROR_INSUFFICIENT_BUFFER, "WinUsb_GetDescriptor/GetLastError"),
         "Descriptor capacity or native errors were changed");
 
   const auto suspend = set_policy(1, AUTO_SUSPEND, {0xa5});
@@ -321,7 +323,7 @@ void WinUsbDescriptorsAndPowerPolicies() {
   const auto rejected = set_policy(1, SUSPEND_DELAY, {});
   Check(rejected.status == Status::ok && rejected.value == 0 &&
         has_native_error(TakeReply(submit(Operation::get_power_policy, policy(1, 0x80000081))),
-                         ERROR_INVALID_PARAMETER),
+                         ERROR_INVALID_PARAMETER, "WinUsb_GetPowerPolicy/GetLastError"),
         "Power policy rejections did not preserve the setter result or getter error");
 
   const int prior_frees = frees;
@@ -362,7 +364,6 @@ void TransferRoutingAndDrain() {
       PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, nullptr);
   Check(server != INVALID_HANDLE_VALUE, "Could not create the native test pipe");
 
-  Dart_PostCObject_DL = CaptureReply;
   const auto session = std::make_shared<UsbSession>();
   Check(session->Bind(1, 1) == Status::ok && TakeReply(1).status == Status::ok,
         "Could not bind the transfer test session");
@@ -420,6 +421,11 @@ void TransferRoutingAndDrain() {
         TakeReply(submit(Operation::get_pipe_policy, policy(0))).data ==
             std::vector<uint8_t>{17, 0, 0, 0},
         "EP0 policy did not use the already-open primary handle");
+  auto unknown_policy = policy(0);
+  unknown_policy.value = 0x80000000;
+  const auto absent = TakeReply(submit(Operation::get_pipe_policy, std::move(unknown_policy)));
+  Check(absent.status == Status::absent && absent.data.empty(),
+        "A native policy refusal did not remain absent");
 
   Check(Number(Call(*session, 10, connection, device, 0, 0)),
         "Could not claim the primary interface");
@@ -440,14 +446,17 @@ void TransferRoutingAndDrain() {
         "Direct OUT did not deliver the native staging bytes");
   Check(Number(Call(*session, 12, connection, device, 0, 2)),
         "Could not select the second alternate");
-  Check(TakeReply(submit(Operation::transfer, pipe(1))).status == Status::native_error,
+  const auto inactive_alternate = TakeReply(submit(Operation::transfer, pipe(1)));
+  Check(inactive_alternate.status == Status::native_error && inactive_alternate.value == 0 &&
+        inactive_alternate.source == "Connection::Resolve",
         "A descriptor for an inactive alternate routed to the reused address");
-  alternate_error = ERROR_GEN_FAILURE;
-  const auto check_alternate_error = [](const PostedReply& reply) {
-    const std::string message(reply.data.begin(), reply.data.end());
+  constexpr DWORD alternate_failure = kAlternateFailure;
+  alternate_error = alternate_failure;
+  const auto check_alternate_error = [alternate_failure](const PostedReply& reply) {
     Check(reply.status == Status::native_error &&
-          message.find("Windows error " + std::to_string(ERROR_GEN_FAILURE)) !=
-              std::string::npos,
+          reply.value == static_cast<int64_t>(alternate_failure) &&
+          reply.source == "WinUsb_GetCurrentAlternateSetting/GetLastError" &&
+          !reply.data.empty(),
           "Routing did not preserve the WinUSB alternate query error");
   };
   check_alternate_error(TakeReply(submit(Operation::transfer, pipe(2))));
@@ -457,10 +466,14 @@ void TransferRoutingAndDrain() {
   check_alternate_error(TakeReply(submit(Operation::control,
       {0, -1, -1, -1, endpoint_setup, 0, 1, nullptr})));
   alternate_error = ERROR_SUCCESS;
-  for (const auto op : {Operation::reset_pipe, Operation::abort_pipe, Operation::flush_pipe}) {
-    Check(TakeReply(submit(op, pipe(2))).value == 1 && last_pipe == 0x82,
-          "Pipe operation lost direction or used the wrong alternate");
-  }
+  const auto check_pipe = [&](Operation op, PipeOperation expected, const char* description) {
+    const auto reply = TakeReply(submit(op, pipe(2)));
+    Check(reply.status == Status::ok && reply.value == 1 &&
+          TakePipeCall(expected, 17, 0x82), description);
+  };
+  check_pipe(Operation::reset_pipe, PipeOperation::reset, "Expected one reset on interface 17 pipe 0x82");
+  check_pipe(Operation::abort_pipe, PipeOperation::abort, "Expected one abort on interface 17 pipe 0x82");
+  check_pipe(Operation::flush_pipe, PipeOperation::flush, "Expected one flush on interface 17 pipe 0x82");
 
   const auto inline_token = submit(Operation::queue, pipe(2));
   Check(TakeReply(inline_token).value == 1 && wait(0).token == inline_token &&
@@ -474,6 +487,14 @@ void TransferRoutingAndDrain() {
   Check(empty_result.status == Status::ok && empty_result.token == empty_token &&
         empty_result.value == 0 && empty_result.data.empty(),
         "A successful zero-byte read lost its completion");
+
+  read_mode = ReadMode::refused;
+  const auto refused_transfer = TakeReply(submit(Operation::transfer, pipe(0)));
+  const auto refused_queue = TakeReply(submit(Operation::queue, pipe(0)));
+  Check(refused_transfer.status == Status::ok && refused_transfer.value == -1 &&
+        refused_transfer.data.empty() && refused_queue.status == Status::ok &&
+        refused_queue.value == 0 && wait(0).status == Status::timeout,
+        "A native refusal was translated into an error or left a queued completion");
 
   read_mode = ReadMode::pending;
   const auto survivor = queue(0);
@@ -556,288 +577,292 @@ void TransferRoutingAndDrain() {
         "Detach did not drain native I/O");
   detach.get();
   session->Stop();
-  {
-    std::lock_guard lock(reply_mutex);
-    Check(replies.empty(), "Unexpected or duplicate native replies");
-  }
   Check(CloseHandle(server), "Could not close the native test pipe");
   read_mode = ReadMode::inline_result;
 }
 
+void PartialSnapshotRecovery() {
+  snapshot = Snapshot::partial;
+  UsbSession session;
+  const auto device = DeviceId(session);
+  const auto connection = Number(Call(session, 9, device));
+  Check(Number(Call(session, 2, device, 0, 7)) == 2 &&
+        Number(Call(session, 6, device, 0, 0)) == 3 &&
+        Call(session, 15, connection).status == Status::absent,
+        "A partial snapshot lost a known ordinal or returned incomplete raw bytes");
+
+  snapshot = Snapshot::complete;
+  Check(DeviceId(session) == device, "Descriptor retry changed the attachment ID");
+  Check(Number(Call(session, 6, device, 0, 0)) == 3 &&
+        Number(Call(session, 6, device, 0, 1, 0)) == 42 &&
+        Number(Call(session, 17, device, 0, 1)) == (int64_t{1} << 32),
+        "Descriptor retry changed the ordinals of existing or recovered interfaces");
+  const auto raw = Call(session, 15, connection);
+  Check(raw.status == Status::ok && raw.data == std::vector<uint8_t>{
+      18, 1, 0, 2, 0, 0, 0, 64, 0x34, 0x12, 0, 0, 0, 1, 0, 0, 0, 2,
+      9, 2, 18, 0, 1, 1, 0, 0x80, 0, 9, 4, 3, 0, 0, 0xff, 0, 0, 0,
+      9, 2, 18, 0, 1, 2, 0, 0x80, 0, 9, 4, 42, 0, 0, 0xff, 0, 0, 0},
+      "Raw descriptors did not retain both configurations in ordinal order");
+  session.Stop();
+  snapshot = Snapshot::regular;
+}
+
+void IndependentDevicesAndFunctions() {
+  FixturePipe primary(function_path, L"_primary", 3);
+  FixturePipe secondary(second_function_path, L"_secondary", 42);
+  FixturePipe other(other_function_path, L"_other", 5);
+  SetPresent({kDevicePath, kOtherDevicePath});
+  const auto a_name = usb_host_proxy::DeviceName(kDevicePath);
+  const auto b_name = usb_host_proxy::DeviceName(kOtherDevicePath);
+
+  const auto session = std::make_shared<UsbSession>();
+  int64_t next = 1;
+  Check(session->Bind(next, 1) == Status::ok && TakeReply(next).status == Status::ok,
+        "Could not bind the topology test session");
+  const auto list = [&] {
+    Check(session->Submit(++next, Operation::list, 0, 0, 0, 0) == Status::ok,
+          "Could not schedule topology enumeration");
+    const auto reply = TakeReply(next);
+    Check(reply.status == Status::ok, "Topology enumeration failed");
+    return reply;
+  };
+  const auto initial = Devices(list().data);
+  Check(initial.size() == 2 && initial.count(a_name) && initial.count(b_name),
+        "The initial list did not contain both physical paths");
+  const auto a = initial.at(a_name);
+  const auto b = initial.at(b_name);
+  Check(a != b, "Two devices shared an attachment ID");
+  const auto first = Number(Call(*session, 9, a));
+  const auto second = Number(Call(*session, 9, b));
+  Check(Number(Call(*session, 10, first, a, 0, 0)) &&
+        Number(Call(*session, 10, first, a, 0, 3)) &&
+        Number(Call(*session, 10, second, b, 0, 0)),
+        "Could not claim three independent function files");
+  primary.Connect();
+  secondary.Connect();
+  other.Connect();
+
+  const auto io = [&](Operation op, int64_t connection, IoArguments args) {
+    Check(session->SubmitIo(++next, op, connection, std::move(args)) == Status::ok,
+          "Could not schedule topology I/O");
+    return TakeReply(next);
+  };
+  last_control_handle = -1;
+  const auto ambiguous = io(Operation::control, first,
+      {0, -1, -1, -1, 0x80, 0, 1, nullptr});
+  Check(ambiguous.status == Status::native_error && ambiguous.value == 0 &&
+        ambiguous.source == "Connection::ResolveControl" && last_control_handle == -1,
+        "A device-recipient request was silently routed with two open functions");
+  const auto selected = io(Operation::control, first,
+      {a, 0, 3, -1, 0x80, 0, 1, nullptr});
+  Check(selected.status == Status::ok && selected.data == std::vector<uint8_t>{0x5a} &&
+        last_control_handle == 42, "Explicit control did not select the second function");
+
+  const auto queue = [&](int64_t connection, int64_t device, int32_t intf) {
+    const auto accepted = io(Operation::queue, connection, {device, 0, intf, 0, 0, 0, 1, nullptr});
+    Check(accepted.status == Status::ok && accepted.value == 1, "Topology read was refused");
+    return accepted.id;
+  };
+  const auto wait = [&](int64_t connection) {
+    return io(Operation::request_wait, connection, {0, -1, -1, -1, 0, 5000, 0, nullptr});
+  };
+  const auto received = [](const PostedReply& reply, int64_t token, uint8_t byte) {
+    return reply.status == Status::ok && reply.token == token && reply.value == 1 &&
+        reply.data == std::vector<uint8_t>{byte};
+  };
+  read_mode = ReadMode::pending;
+  const auto primary_read = queue(first, a, 0);
+  const auto secondary_read = queue(first, a, 3);
+  const auto other_read = queue(second, b, 0);
+  const int before_release = frees;
+  Check(Number(Call(*session, 11, first, a, 0, 0)) && frees == before_release + 1,
+        "Last release failed to close exactly the selected function");
+  const auto canceled = wait(first);
+  Check(canceled.status == Status::ok && canceled.token == primary_read && canceled.value == -1,
+        "Last release did not cancel its own pending read");
+  secondary.Write(0x54);
+  Check(received(wait(first), secondary_read, 0x54),
+        "Last release affected I/O in another function of the same device");
+
+  queue(first, a, 3);
+  SetPresent({kOtherDevicePath});
+  const int before_detach = frees;
+  const auto refreshed = list();
+  const auto detached = AwaitEvent(2, a_name);
+  Check(Devices(refreshed.data) == std::map<std::string, int64_t>{{b_name, b}} &&
+        detached.id == a && detached.sequence < refreshed.sequence &&
+        detached.freed == before_detach + 1 &&
+        Call(*session, 2, a).status == Status::invalid &&
+        Call(*session, 14, first).status == Status::invalid,
+        "The scan published removal before cleanup or affected the wrong attachment");
+  other.Write(0x67);
+  Check(received(wait(second), other_read, 0x67),
+        "Detaching A canceled or misrouted the read on B with the same endpoint address");
+
+  SetPresent({kDevicePath, kOtherDevicePath});
+  Notify(kDevicePath, false);
+  const auto attached = AwaitEvent(1, a_name);
+  Check(attached.id != a && attached.sequence > detached.sequence &&
+        Call(*session, 2, a).status == Status::invalid,
+        "A same-path arrival reused a retired attachment");
+  session->Stop();
+  read_mode = ReadMode::inline_result;
+  second_function_path.clear();
+  other_function_path.clear();
+  SetPresent({kDevicePath});
+}
+
+void NotificationDuringEnumeration() {
+  const auto session = std::make_shared<UsbSession>();
+  Check(session->Bind(1, 1) == Status::ok && TakeReply(1).status == Status::ok,
+        "Could not bind the notification test session");
+  const auto a_name = usb_host_proxy::DeviceName(kDevicePath);
+  const auto b_name = usb_host_proxy::DeviceName(kOtherDevicePath);
+  const auto a = DeviceId(*session);
+  {
+    std::lock_guard lock(reply_mutex);
+    Check(events.empty(), "Initial enumeration synthesized an attachment");
+  }
+  Notify(kDevicePath, false);
+  Notify(kDevicePath, false);
+  Check(AwaitEvent(1, a_name).id == a, "An arrival after enumeration duplicated the device");
+
+  std::promise<void> entered, resume;
+  unavailable_entered = &entered;
+  unavailable_resume = resume.get_future().share();
+  SetPresent({kDevicePath, kUnavailablePath});
+  Check(session->Submit(2, Operation::list, 0, 0, 0, 0) == Status::ok &&
+        entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+        "Enumeration did not reach the unpublished device");
+  SetPresent({});
+  Notify(kUnavailablePath, true);
+  Notify(kDevicePath, true);
+  Check(Call(*session, 2, a).status == Status::invalid,
+        "Removal did not invalidate a listed device during the blocked scan");
+  resume.set_value();
+  const auto scan = TakeReply(2);
+  unavailable_entered = nullptr;
+  Check(scan.status == Status::ok && Devices(scan.data).empty(),
+        "A scan published a stale attachment after its removal");
+
+  // This arrival is queued after both removals. Waiting for it lets us check
+  // the complete preceding sequence without assuming the scan preceded detach.
+  SetPresent({kOtherDevicePath});
+  Notify(kOtherDevicePath, false);
+  const auto attached = AwaitEvent(1, b_name);
+  const auto detached = AwaitEvent(2, a_name);
+  {
+    std::lock_guard lock(reply_mutex);
+    Check(detached.id == a && detached.sequence < attached.sequence &&
+          events.size() == 3, "Duplicate attach or detach for an unpublished device");
+  }
+  session->Stop();
+  SetPresent({kDevicePath});
+}
+
+void DetachCancelsBothConnectionsBeforeDrainingEither() {
+  FixturePipe primary(function_path, L"_drain_first", 3);
+  FixturePipe secondary(second_function_path, L"_drain_second", 42);
+  const auto session = std::make_shared<UsbSession>();
+  Check(session->Bind(1, 1) == Status::ok && TakeReply(1).status == Status::ok,
+        "Could not bind the concurrent detach test");
+  const auto device = DeviceId(*session);
+  const auto first = Number(Call(*session, 9, device));
+  const auto second = Number(Call(*session, 9, device));
+  Check(Number(Call(*session, 10, first, device, 0, 1)) &&
+        Number(Call(*session, 10, second, device, 0, 3)),
+        "Could not claim separate functions in two connections");
+  primary.Connect();
+  secondary.Connect();
+  read_mode = ReadMode::pending;
+  Check(session->SubmitIo(2, Operation::transfer, first,
+            {device, 0, 1, 0, 0, 0, 1, nullptr}) == Status::ok &&
+        session->SubmitIo(3, Operation::transfer, second,
+            {device, 0, 3, 0, 0, 0, 1, nullptr}) == Status::ok,
+        "Could not submit the concurrent reads");
+  AwaitReads(0x82, 1);
+  AwaitReads(0x83, 1);
+
+  std::promise<void> first_entered, first_resume, second_entered, second_resume;
+  alternate_entered = &first_entered;
+  alternate_resume = first_resume.get_future().share();
+  descriptor_entered = &second_entered;
+  descriptor_resume = second_resume.get_future().share();
+  Check(session->Submit(4, Operation::set_alternate, first, device, 0, 2) == Status::ok &&
+        session->SubmitIo(5, Operation::get_descriptor, second,
+            {device, 0, 3, -1, uint64_t{USB_INTERFACE_DESCRIPTOR_TYPE} << 8,
+             0, 16, nullptr}) == Status::ok &&
+        first_entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready &&
+        second_entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+        "Both functions must have an admitted call holding their handles");
+
+  const int before = frees;
+  SetPresent({});
+  Notify(kDevicePath, true);
+  for (const int64_t request : {2, 3}) {
+    const auto reply = TakeReply(request);
+    Check(reply.status == Status::ok && reply.value == -1 && reply.data.empty(),
+          "Detach must cancel both reads before waiting on either connection");
+  }
+  Check(frees == before, "Detach freed a function with an admitted call");
+  first_resume.set_value();
+  second_resume.set_value();
+  Check(TakeReply(4).status == Status::ok && TakeReply(5).status == Status::ok,
+        "Detach discarded admitted synchronous WinUSB results");
+  Check(AwaitEvent(2, usb_host_proxy::DeviceName(kDevicePath)).freed == before + 3,
+        "Detach was published before both connections released their handles");
+  session->Stop();
+  alternate_entered = nullptr;
+  descriptor_entered = nullptr;
+  read_mode = ReadMode::inline_result;
+  second_function_path.clear();
+  SetPresent({kDevicePath});
+}
+
+void FailedBindUnregistersDeviceNotifications() {
+  reject_hub_registration = true;
+  const auto session = std::make_shared<UsbSession>();
+  Check(session->Bind(1, 1) == Status::ok && TakeReply(1).status == Status::native_error,
+        "A notification registration failure did not fail bind");
+  AwaitNotificationCleanup();
+  session->Stop();
+  reject_hub_registration = false;
+}
+
 }  // namespace
 
-namespace usb_host_proxy {
+int main(int argc, char** argv) {
+  Check(argc == 2, "Usage: usb_session_test <scenario>");
+  const struct {
+    std::string_view name;
+    void (*run)();
+  } scenarios[] = {
+      {"grouped_claims_and_lifetime", GroupedClaimsAndLifetime},
+      {"detach_during_operation", DetachWhileAnOperationUsesTheHandle},
+      {"descriptors_and_power_policies", WinUsbDescriptorsAndPowerPolicies},
+      {"partial_snapshot_recovery", PartialSnapshotRecovery},
+      {"transfer_routing_and_drain", TransferRoutingAndDrain},
+      {"independent_devices_and_functions", IndependentDevicesAndFunctions},
+      {"notification_during_enumeration", NotificationDuringEnumeration},
+      {"detach_cancels_both_connections", DetachCancelsBothConnectionsBeforeDrainingEither},
+      {"failed_bind_unregisters_notifications", FailedBindUnregistersDeviceNotifications},
+  };
+  const auto selected = std::find_if(std::begin(scenarios), std::end(scenarios),
+      [&](const auto& scenario) { return scenario.name == argv[1]; });
+  Check(selected != std::end(scenarios), ("Unknown session scenario: " + std::string(argv[1])).c_str());
 
-bool EqualsPath(std::wstring_view left, std::wstring_view right) {
-  return left == right;
-}
-
-std::string DeviceName(std::wstring_view path) {
-  std::string name;
-  for (const auto character : path) name.push_back(static_cast<char>(character));
-  return name;
-}
-
-std::vector<std::wstring> EnumerateDevicePaths() { return present; }
-
-std::optional<Device> ReadDevice(const std::wstring&, const Device*) {
-  Device device{};
-  device.speed = UsbHighSpeed;
-  Configuration active{};
-  active.value = 1;
-  active.interfaces = {{3, 0}, {17, 0}, {17, 7}};
-  active.interfaces[0].endpoints = {
-      {0x81, USB_ENDPOINT_TYPE_INTERRUPT, 64, 1},
-      {0x01, USB_ENDPOINT_TYPE_BULK, 64, 0}};
-  active.interfaces[1].endpoints = {{0x82, USB_ENDPOINT_TYPE_BULK, 64, 0}};
-  active.interfaces[2].endpoints = active.interfaces[1].endpoints;
-  Configuration inactive{};
-  inactive.value = 2;
-  inactive.interfaces = {{3, 0}};
-  device.configurations = {{active}, {inactive}};
-  return device;
-}
-
-std::optional<uint8_t> ReadActiveConfiguration(const std::wstring&) {
-  return active_configuration;
-}
-
-std::vector<WinUsbFunction> FindWinUsbFunctions(const std::wstring&, bool paths) {
-  ++bindings_checked;
-  return {{L"usb\\function", paths ? std::vector<std::wstring>{function_path}
-                                    : std::vector<std::wstring>{}, 3}};
-}
-
-}  // namespace usb_host_proxy
-
-BOOL __stdcall WinUsb_Initialize(HANDLE file, PWINUSB_INTERFACE_HANDLE handle) {
-  ++opened_functions;
-  *handle = new FakeHandle{file, 3};
-  return TRUE;
-}
-
-BOOL __stdcall WinUsb_GetAssociatedInterface(WINUSB_INTERFACE_HANDLE parent,
-    UCHAR index, PWINUSB_INTERFACE_HANDLE handle) {
-  if (index != 0) {
-    SetLastError(ERROR_NO_MORE_ITEMS);
-    return FALSE;
-  }
-  auto* primary = static_cast<FakeHandle*>(parent);
-  if (primary->associated_open) {
-    SetLastError(ERROR_ALREADY_EXISTS);
-    return FALSE;
-  }
-  primary->associated_open = true;
-  *handle = new FakeHandle{primary->file, 17, primary};
-  return TRUE;
-}
-
-BOOL __stdcall WinUsb_QueryInterfaceSettings(WINUSB_INTERFACE_HANDLE handle,
-    UCHAR, PUSB_INTERFACE_DESCRIPTOR descriptor) {
-  descriptor->bInterfaceNumber = static_cast<UCHAR>(static_cast<FakeHandle*>(handle)->number);
-  return TRUE;
-}
-
-BOOL __stdcall WinUsb_SetCurrentAlternateSetting(WINUSB_INTERFACE_HANDLE handle,
-                                                UCHAR alternate) {
-  Check(static_cast<FakeHandle*>(handle)->number == 17, "Wrong interface handle");
-  if (alternate_entered) {
-    alternate_entered->set_value();
-    alternate_resume.wait();
-  }
-  last_alternate = alternate;
-  static_cast<FakeHandle*>(handle)->alternate = alternate;
-  return TRUE;
-}
-
-BOOL __stdcall WinUsb_GetCurrentAlternateSetting(WINUSB_INTERFACE_HANDLE handle,
-                                                 PUCHAR alternate) {
-  ++alternate_reads;
-  const auto error = alternate_error.load();
-  if (error != ERROR_SUCCESS) {
-    SetLastError(error);
-    return FALSE;
-  }
-  *alternate = static_cast<FakeHandle*>(handle)->alternate;
-  return TRUE;
-}
-
-BOOL __stdcall WinUsb_GetDescriptor(WINUSB_INTERFACE_HANDLE handle, UCHAR type, UCHAR index,
-                                    USHORT language, PUCHAR buffer, ULONG length, PULONG size) {
-  if (descriptor_entered) {
-    descriptor_entered->set_value();
-    descriptor_resume.wait();
-  }
-  const uint8_t bytes[] = {type, index, static_cast<uint8_t>(language),
-                           static_cast<uint8_t>(language >> 8),
-                           static_cast<uint8_t>(static_cast<FakeHandle*>(handle)->number)};
-  *size = 0;
-  if (!length) return TRUE;
-  if (length < sizeof(bytes)) {
-    SetLastError(ERROR_INSUFFICIENT_BUFFER);
-    return FALSE;
-  }
-  std::copy_n(bytes, sizeof(bytes), buffer);
-  *size = sizeof(bytes);
-  return TRUE;
-}
-
-BOOL __stdcall WinUsb_GetPowerPolicy(WINUSB_INTERFACE_HANDLE handle, ULONG type,
-                                     PULONG size, PVOID value) {
-  const auto* intf = static_cast<FakeHandle*>(handle);
-  Check(intf->number == 3, "Power policy read used an associated interface handle");
-  if (type == AUTO_SUSPEND) {
-    Check(*size == sizeof(UCHAR), "AUTO_SUSPEND should use a one-byte buffer");
-    *static_cast<UCHAR*>(value) = intf->auto_suspend;
-  } else if (type == SUSPEND_DELAY) {
-    Check(*size == sizeof(ULONG), "SUSPEND_DELAY should use a ULONG buffer");
-    *static_cast<ULONG*>(value) = intf->suspend_delay;
-  } else {
-    SetLastError(ERROR_INVALID_PARAMETER);
-    return FALSE;
-  }
-  return TRUE;
-}
-
-BOOL __stdcall WinUsb_SetPowerPolicy(WINUSB_INTERFACE_HANDLE handle, ULONG type,
-                                     ULONG size, PVOID value) {
-  auto* intf = static_cast<FakeHandle*>(handle);
-  Check(intf->number == 3, "Power policy write used an associated interface handle");
-  if (type == AUTO_SUSPEND && size == sizeof(UCHAR)) {
-    intf->auto_suspend = *static_cast<const UCHAR*>(value);
-  } else if (type == SUSPEND_DELAY && size == sizeof(ULONG)) {
-    std::memcpy(&intf->suspend_delay, value, size);
-  } else {
-    SetLastError(ERROR_INVALID_PARAMETER);
-    return FALSE;
-  }
-  return TRUE;
-}
-
-BOOL __stdcall WinUsb_ReadPipe(WINUSB_INTERFACE_HANDLE handle, UCHAR pipe, PUCHAR buffer,
-                               ULONG length, PULONG count, LPOVERLAPPED overlapped) {
-  last_pipe = pipe;
-  if (read_mode == ReadMode::pending) {
-    auto* intf = static_cast<FakeHandle*>(handle);
-    {
-      std::lock_guard lock(read_mutex);
-      reads.push_back({overlapped, intf, pipe});
-      const auto done = ReadFile(intf->file, buffer, length, nullptr, overlapped);
-      Check(!done && GetLastError() == ERROR_IO_PENDING,
-            "The native read should have started pending");
-      read_ready.notify_all();
-    }
-    SetLastError(ERROR_IO_PENDING);
-    return FALSE;
-  }
-  *count = length ? 1 : 0;
-  if (*count) buffer[0] = 0x41;
-  return TRUE;
-}
-
-BOOL __stdcall WinUsb_WritePipe(WINUSB_INTERFACE_HANDLE, UCHAR pipe, PUCHAR buffer,
-                                ULONG length, PULONG count, LPOVERLAPPED) {
-  last_pipe = pipe;
-  last_write.assign(buffer, buffer + length);
-  *count = length;
-  return TRUE;
-}
-
-BOOL __stdcall WinUsb_ControlTransfer(WINUSB_INTERFACE_HANDLE handle,
-    WINUSB_SETUP_PACKET setup, PUCHAR buffer, ULONG length, PULONG count, LPOVERLAPPED) {
-  last_control_handle = static_cast<FakeHandle*>(handle)->number;
-  Check(setup.Length == length, "Setup packet and buffer lengths differ");
-  *count = length ? 1 : 0;
-  if (*count) buffer[0] = 0x5a;
-  return TRUE;
-}
-
-BOOL __stdcall WinUsb_GetOverlappedResult(WINUSB_INTERFACE_HANDLE handle,
-    LPOVERLAPPED overlapped, LPDWORD count, BOOL wait) {
-  const auto* primary = static_cast<FakeHandle*>(handle);
-  BOOL success;
-  DWORD error;
-  {
-    std::lock_guard lock(read_mutex);
-    const auto it = std::find_if(reads.begin(), reads.end(), [overlapped](const auto& item) {
-      return item.overlapped == overlapped;
-    });
-    Check(it != reads.end() && !wait && primary->number == 3 &&
-          primary->file == it->handle->file,
-          "I/O was not reaped once through the primary handle without blocking");
-    success = GetOverlappedResult(primary->file, overlapped, count, FALSE);
-    error = success ? ERROR_SUCCESS : GetLastError();
-    if (error != ERROR_IO_INCOMPLETE) reads.erase(it);
-  }
-  Check(success || error == ERROR_OPERATION_ABORTED || error == ERROR_IO_INCOMPLETE,
-        "Pending Win32 I/O failed for a reason other than cancellation");
-  SetLastError(error);
-  return success;
-}
-
-BOOL __stdcall WinUsb_ResetPipe(WINUSB_INTERFACE_HANDLE, UCHAR pipe) {
-  last_pipe = pipe;
-  return TRUE;
-}
-
-BOOL __stdcall WinUsb_AbortPipe(WINUSB_INTERFACE_HANDLE, UCHAR pipe) {
-  last_pipe = pipe;
-  return TRUE;
-}
-
-BOOL __stdcall WinUsb_FlushPipe(WINUSB_INTERFACE_HANDLE, UCHAR pipe) {
-  last_pipe = pipe;
-  return TRUE;
-}
-
-BOOL __stdcall WinUsb_GetPipePolicy(WINUSB_INTERFACE_HANDLE handle, UCHAR pipe,
-    ULONG policy, PULONG length, PVOID value) {
-  Check(static_cast<FakeHandle*>(handle)->number == 3 && pipe == 0 &&
-        policy == PIPE_TRANSFER_TIMEOUT && *length >= sizeof(ULONG),
-        "Wrong native EP0 policy arguments");
-  *length = sizeof(ULONG);
-  *static_cast<ULONG*>(value) = ep0_timeout;
-  return TRUE;
-}
-
-BOOL __stdcall WinUsb_SetPipePolicy(WINUSB_INTERFACE_HANDLE handle, UCHAR pipe,
-    ULONG policy, ULONG length, PVOID value) {
-  Check(static_cast<FakeHandle*>(handle)->number == 3 && pipe == 0 &&
-        policy == PIPE_TRANSFER_TIMEOUT && length == sizeof(ULONG),
-        "Wrong native EP0 policy arguments");
-  const auto* bytes = static_cast<uint8_t*>(value);
-  ep0_timeout = bytes[0] | (ULONG{bytes[1]} << 8) |
-                (ULONG{bytes[2]} << 16) | (ULONG{bytes[3]} << 24);
-  return TRUE;
-}
-
-BOOL __stdcall WinUsb_Free(WINUSB_INTERFACE_HANDLE handle) {
-  auto* item = static_cast<FakeHandle*>(handle);
-  {
-    std::lock_guard lock(read_mutex);
-    Check(std::none_of(reads.begin(), reads.end(),
-                       [item](const auto& read) { return read.handle == item; }),
-          "WinUSB handle freed with pending I/O");
-  }
-  DWORD flags = 0;
-  Check(GetHandleInformation(item->file, &flags), "File closed before WinUSB handle");
-  Check(!item->associated_open, "Primary freed before associated handle");
-  if (item->primary) item->primary->associated_open = false;
-  ++frees;
-  delete item;
-  return TRUE;
-}
-
-int main() {
   wchar_t folder[MAX_PATH];
   wchar_t path[MAX_PATH];
   const auto length = GetTempPathW(MAX_PATH, folder);
   Check(length && length < MAX_PATH && GetTempFileNameW(folder, L"usb", 0, path),
         "Unable to create native sharing test file");
   function_path = path;
-  GroupedClaimsAndLifetime();
-  DetachWhileAnOperationUsesTheHandle();
-  WinUsbDescriptorsAndPowerPolicies();
-  TransferRoutingAndDrain();
+  Dart_PostCObject_DL = CaptureReply;
+  selected->run();
+  CheckNoRegistrations();
+  {
+    std::lock_guard lock(reply_mutex);
+    Check(replies.empty(), "Unexpected or duplicate native replies");
+  }
   Check(DeleteFileW(path), "Native file was still open after shutdown");
 }

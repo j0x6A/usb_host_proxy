@@ -57,6 +57,21 @@ add_subdirectory("runner")
 # them to the application.
 include(flutter/generated_plugins.cmake)
 
+# Use the existing runner and plugin exports with synthetic discovery and WinUSB
+# only in the explicitly selected integration test build.
+if("$ENV{USB_HOST_PROXY_FFI_TEST}" STREQUAL "true")
+  get_target_property(usb_sources usb_host_proxy_plugin SOURCES)
+  list(REMOVE_ITEM usb_sources usb_discovery.cpp)
+  set_property(TARGET usb_host_proxy_plugin PROPERTY SOURCES "${usb_sources}")
+  target_sources(usb_host_proxy_plugin PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../windows/tests/usb_fixture.cpp")
+  target_compile_definitions(usb_host_proxy_plugin PRIVATE
+    USB_HOST_PROXY_FFI_TEST _CFGMGR32_)
+  get_target_property(usb_libraries usb_host_proxy_plugin LINK_LIBRARIES)
+  list(REMOVE_ITEM usb_libraries cfgmgr32 setupapi winusb)
+  set_property(TARGET usb_host_proxy_plugin PROPERTY LINK_LIBRARIES "${usb_libraries}")
+endif()
+
 
 # === Installation ===
 # Support files are copied into place next to the executable, so that it can

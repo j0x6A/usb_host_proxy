@@ -90,7 +90,7 @@ public final class UsbHostProxy {
     public interface Completion {
         /** Delivers an operation-specific boxed value, native object, or null. */
         void success(Object value);
-        /** Delivers the original failure for translation on the Dart side. */
+        /** Delivers the original Java failure. */
         void failure(Throwable error);
     }
 
@@ -118,6 +118,8 @@ public final class UsbHostProxy {
         private volatile boolean active = true;
         /** True after this lifetime was returned to Dart, not merely discovered. Session-guarded. */
         private boolean exposed = false;
+        /** Notification handled or consumed during startup; session-guarded. */
+        private boolean attachNotified = false;
         /** Weak registrations do not retain every framework snapshot until detach. */
         private final Set<Descriptor<?>> views = Collections.newSetFromMap(new WeakHashMap<>());
 
@@ -177,30 +179,24 @@ public final class UsbHostProxy {
     public static final class Device {
         /** Cleared by Java even if Dart keeps its JNI reference to this view. */
         private final Descriptor<UsbDevice> nativeDescriptor;
-        /** Shared invalidation flag and immutable name/hash; contains no USB handles. */
-        final Lifetime lifetime;
-        /** Session used for dispatch and engine-lifecycle checks. */
-        private final Session owner;
-        /** Notification handled or consumed during startup; session-guarded. */
-        private boolean attachNotified = false;
 
         private Device(Session owner, UsbDevice device, Lifetime lifetime) {
-            this.owner = owner;
-            this.lifetime = lifetime;
             this.nativeDescriptor = new Descriptor<>(owner, lifetime, device);
         }
+
+        Lifetime lifetime() { return nativeDescriptor.lifetime; }
 
         /** Internal framework access; raw descriptors do not escape through JNI. */
         UsbDevice descriptor() { return nativeDescriptor.get(); }
 
         /** Name and equality/hash remain usable after invalidation. */
-        public String getDeviceName() { return lifetime.name; }
+        public String getDeviceName() { return lifetime().name; }
         @Override public boolean equals(Object other) {
-            return other instanceof Device && lifetime.name.equals(((Device) other).lifetime.name);
+            return other instanceof Device && getDeviceName().equals(((Device) other).getDeviceName());
         }
-        @Override public int hashCode() { return lifetime.deviceHash; }
+        @Override public int hashCode() { return lifetime().deviceHash; }
         @Override public String toString() {
-            return nativeDescriptor.describe("UsbDevice(name=" + lifetime.name + ", unavailable)");
+            return nativeDescriptor.describe("UsbDevice(name=" + getDeviceName() + ", unavailable)");
         }
 
         public int getDeviceId() { return descriptor().getDeviceId(); }
@@ -215,15 +211,15 @@ public final class UsbHostProxy {
         public int getConfigurationCount() { return descriptor().getConfigurationCount(); }
         public int getInterfaceCount() { return descriptor().getInterfaceCount(); }
         public Configuration getConfiguration(int index) {
-            return new Configuration(owner, lifetime, descriptor().getConfiguration(index));
+            return new Configuration(nativeDescriptor.owner, lifetime(), descriptor().getConfiguration(index));
         }
         public Interface getInterface(int index) {
-            return new Interface(owner, lifetime, descriptor().getInterface(index));
+            return new Interface(nativeDescriptor.owner, lifetime(), descriptor().getInterface(index));
         }
 
         /** Reads serial on a worker, retaining a local reference only for the admitted call. */
         public void serial(Completion completion) {
-            owner.work(completion, () -> {
+            nativeDescriptor.owner.work(completion, () -> {
                 UsbDevice descriptor = descriptor();
                 return descriptor.getSerialNumber();
             });
@@ -309,7 +305,7 @@ public final class UsbHostProxy {
         private final String permissionAction;
         /** Asynchronous USB operations and connection closes owned by this session. */
         private final ExecutorService workers = Executors.newCachedThreadPool();
-        /** Last observed device views by Android name, used for event bookkeeping only. */
+        /** Latest view of each active device lifetime, keyed by Android name. */
         private final Map<String, Device> devices = new HashMap<>();
         /** Published connections, retained until their worker close finishes. */
         private final Set<Connection> connections = new HashSet<>();
@@ -349,8 +345,8 @@ public final class UsbHostProxy {
                     try {
                         UsbDevice reply = extraDevice(intent);
                         boolean granted = reply != null
-                            && pending.device.lifetime.isAlive()
-                            && reply.getDeviceName().equals(pending.device.lifetime.name)
+                            && pending.lifetime.isAlive()
+                            && reply.getDeviceName().equals(pending.lifetime.name)
                             && intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
                         pending.finish(granted, null);
                     } catch (Throwable error) { pending.finish(null, error); }
@@ -400,19 +396,18 @@ public final class UsbHostProxy {
         /** Rejects ended views even if Android later reuses their name. */
         private void checkDevice(Device device) {
             checkActive();
-            if (device.owner != this) throw new IllegalArgumentException("Device belongs to another session");
-            if (!device.lifetime.isAlive()) throw new IllegalStateException("USB device is detached");
+            if (device.nativeDescriptor.owner != this) throw new IllegalArgumentException("Device belongs to another session");
+            if (!device.lifetime().isAlive()) throw new IllegalStateException("USB device is detached");
         }
 
-        /** Keeps the latest framework view and the name's notification flag; requires the monitor. */
+        /** Keeps the latest framework view for the name; requires the monitor. */
         private Device remember(UsbDevice usbDevice) {
             String name = usbDevice.getDeviceName();
             Device previous = devices.get(name);
             // Reusing a view saves an allocation; it does not validate an attachment.
             if (previous != null && previous.descriptor() == usbDevice) return previous;
-            Lifetime lifetime = previous == null ? new Lifetime(name) : previous.lifetime;
+            Lifetime lifetime = previous == null ? new Lifetime(name) : previous.lifetime();
             Device device = new Device(this, usbDevice, lifetime);
-            device.attachNotified = previous != null && previous.attachNotified;
             devices.put(name, device);
             return device;
         }
@@ -426,17 +421,15 @@ public final class UsbHostProxy {
             checkActive();
             if (manager == null) return new Device[0];
             Map<String, UsbDevice> found = manager.getDeviceList();
-            // Reconcile resource owners as well as the latest descriptor views.
             Set<String> missing = new HashSet<>(devices.keySet());
+            // A rejected close submission can leave a connection after its device was removed.
             for (Connection connection : connections) missing.add(connection.deviceLifetime.name);
-            for (Permission permission : permissions.values()) missing.add(permission.device.lifetime.name);
-            for (Call call : calls) if (call.openingName != null) missing.add(call.openingName);
             missing.removeAll(found.keySet());
             for (String name : missing) removeDevice(name);
             ArrayList<Device> result = new ArrayList<>();
             for (UsbDevice usbDevice : found.values()) {
                 Device device = remember(usbDevice);
-                device.lifetime.exposed = true;
+                device.lifetime().exposed = true;
                 result.add(device);
             }
             return result.toArray(new Device[0]);
@@ -449,13 +442,14 @@ public final class UsbHostProxy {
          */
         public synchronized Device eventDevice(Device device, boolean detached) {
             if (!active) return null;
-            if (device.owner != this) throw new IllegalArgumentException("Device belongs to another session");
+            if (device.nativeDescriptor.owner != this) throw new IllegalArgumentException("Device belongs to another session");
+            Lifetime lifetime = device.lifetime();
             if (detached) {
-                Device current = devices.get(device.lifetime.name);
-                if (current != null && current.lifetime != device.lifetime && current.lifetime.exposed) return null;
+                Device current = devices.get(lifetime.name);
+                if (current != null && current.lifetime() != lifetime && current.lifetime().exposed) return null;
             } else {
-                if (!device.lifetime.isAlive()) return null;
-                device.lifetime.exposed = true;
+                if (!lifetime.isAlive()) return null;
+                lifetime.exposed = true;
             }
             return device;
         }
@@ -481,7 +475,7 @@ public final class UsbHostProxy {
                 int flags = PendingIntent.FLAG_CANCEL_CURRENT;
                 if (Build.VERSION.SDK_INT >= 31) flags |= PendingIntent.FLAG_MUTABLE;
                 PendingIntent pendingIntent = PendingIntent.getBroadcast(context, request, intent, flags);
-                Permission permission = new Permission(device, pendingIntent, call);
+                Permission permission = new Permission(device.lifetime(), pendingIntent, call);
                 permissions.put(request, permission);
                 try {
                     workers.execute(() -> {
@@ -532,14 +526,13 @@ public final class UsbHostProxy {
             Call call = new Call(this, completion);
             try {
                 checkDevice(device);
-                call.openingName = device.lifetime.name;
                 workers.execute(() -> {
                     UsbDeviceConnection opened;
                     try {
                         UsbDevice descriptor;
                         synchronized (Session.this) {
                             if (call.completion == null) return;
-                            if (call.openingName == null) {
+                            if (!device.lifetime().isAlive()) {
                                 call.finish(null, new IllegalStateException("USB device detached while opening"));
                                 return;
                             }
@@ -550,9 +543,9 @@ public final class UsbHostProxy {
                     } catch (Throwable error) { call.finish(null, error); return; }
                     synchronized (Session.this) {
                         // The native open may have completed after detach or session shutdown.
-                        if (call.completion != null && call.openingName != null && device.lifetime.isAlive()) {
+                        if (call.completion != null && device.lifetime().isAlive()) {
                             if (opened == null) { call.finish(null, null); return; }
-                            Connection connection = new Connection(this, device.lifetime, opened);
+                            Connection connection = new Connection(this, device.lifetime(), opened);
                             connections.add(connection);
                             call.finish(connection, null);
                             return;
@@ -620,8 +613,8 @@ public final class UsbHostProxy {
                 return;
             }
             Device device = remember(present);
-            if (device.attachNotified || (!notify && events != null)) return;
-            device.attachNotified = true;
+            if (device.lifetime().attachNotified || (!notify && events != null)) return;
+            device.lifetime().attachNotified = true;
             if (notify && events != null) {
                 try { events.attached(device); }
                 catch (RuntimeException error) { Log.w("UsbHostProxy", "USB listener unavailable", error); }
@@ -642,20 +635,15 @@ public final class UsbHostProxy {
          */
         private void removeDevice(String name) {
             Device device = devices.remove(name);
-            if (device != null) device.lifetime.end();
+            if (device != null) device.lifetime().end();
             for (Map.Entry<Integer, Permission> entry : new ArrayList<>(permissions.entrySet())) {
-                if (entry.getValue().device.lifetime.name.equals(name)) {
-                    entry.getValue().device.lifetime.end();
+                if (entry.getValue().lifetime.name.equals(name)) {
                     permissions.remove(entry.getKey());
                     entry.getValue().finish(false, null);
                 }
             }
-            for (Call call : new ArrayList<>(calls)) {
-                if (name.equals(call.openingName)) call.openingName = null;
-            }
             for (Connection connection : new ArrayList<>(connections)) {
                 if (connection.deviceLifetime.name.equals(name)) {
-                    connection.deviceLifetime.end();
                     connection.close(null);
                 }
             }
@@ -672,7 +660,7 @@ public final class UsbHostProxy {
         private synchronized void dispose() {
             if (!active) return;
             active = false;
-            for (Device device : devices.values()) device.lifetime.end();
+            for (Device device : devices.values()) device.lifetime().end();
             context.unregisterReceiver(usbReceiver);
             context.unregisterReceiver(permissionReceiver);
             for (Permission permission : permissions.values()) permission.finish(null, new IllegalStateException("USB session has ended"));
@@ -698,14 +686,14 @@ public final class UsbHostProxy {
 
     /** Owns the reply token and callback for one Android permission request. */
     private static final class Permission {
-        /** Supplied descriptor view; only its Android name correlates device events. */
-        final Device device;
+        /** Attachment state used to validate replies and match detach. */
+        final Lifetime lifetime;
         /** Android reply token, cancelled when the decision is settled. */
         final PendingIntent intent;
         final Call call;
 
-        Permission(Device device, PendingIntent intent, Call call) {
-            this.device = device;
+        Permission(Lifetime lifetime, PendingIntent intent, Call call) {
+            this.lifetime = lifetime;
             this.intent = intent;
             this.call = call;
         }
@@ -723,8 +711,6 @@ public final class UsbHostProxy {
         final Session owner;
         /** Cleared before delivery so late workers cannot complete the call twice. */
         Completion completion;
-        /** Open-attempt name, set before dispatch and cleared on detach under the session monitor. */
-        String openingName;
 
         /** Registers a pending callback; caller holds the owner's monitor. */
         Call(Session owner, Completion completion) {

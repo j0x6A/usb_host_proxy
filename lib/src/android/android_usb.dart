@@ -16,27 +16,6 @@ import 'bindings.g.dart' as j;
 
 // Java owns USB resources and validity. Dart owns only JNI references to Java
 // views: temporaries are released eagerly, escaping views use native finalizers.
-/// Translates Java state/argument failures; other Java exceptions remain intact.
-///
-/// The caught exception reference is released here only when it is replaced by a
-/// Dart error. A rethrown [JThrowable] remains owned by the receiving caller.
-T _java<T>(T Function() operation) {
-  try {
-    return operation();
-  } on JThrowable catch (error) {
-    if (error.isA(j.IllegalStateException.type)) {
-      final message = error.message;
-      error.release();
-      throw StateError(message);
-    }
-    if (error.isA(j.IllegalArgumentException.type)) {
-      final message = error.message;
-      error.release();
-      throw ArgumentError(message);
-    }
-    rethrow;
-  }
-}
 
 /// Consumes a temporary Java string reference and preserves native null.
 String? _string(JString? value) => value?.toDartString(releaseOriginal: true);
@@ -69,10 +48,7 @@ Future<T> _call<T>(
         try {
           // Throw on the JNI thread so JNIgen preserves the original Java
           // exception type, message and stack trace, just like direct calls.
-          _java(() => j.UsbHostProxy.rethrowError(error));
-          if (!result.isCompleted) {
-            result.completeError(StateError('Missing Android error'));
-          }
+          j.UsbHostProxy.rethrowError(error);
         } catch (failure, stack) {
           if (!result.isCompleted) result.completeError(failure, stack);
         } finally {
@@ -82,7 +58,7 @@ Future<T> _call<T>(
     ),
   );
   try {
-    _java(() => start(callback));
+    start(callback);
   } catch (error, stack) {
     if (!result.isCompleted) result.completeError(error, stack);
   } finally {
@@ -153,7 +129,7 @@ final class AndroidUsb {
     }
     final engineId = PlatformDispatcher.instance.engineId;
     if (engineId == null) throw StateError('No Flutter engine is attached');
-    final reference = _java(() => j.UsbHostProxy.session(engineId))!;
+    final reference = j.UsbHostProxy.session(engineId)!;
     final listener = j.UsbHostProxy$Events.implement(
       j.$UsbHostProxy$Events(
         attached$async: true,
@@ -172,7 +148,7 @@ final class AndroidUsb {
       ),
     );
     try {
-      _java(() => reference.listen(listener));
+      reference.listen(listener);
       return reference;
     } catch (_) {
       reference.release();
@@ -195,7 +171,7 @@ final class AndroidUsb {
     if (device == null) return;
     try {
       if (!stream.hasListener || stream.isClosed || _reference == null) return;
-      final accepted = _java(() => _session.eventDevice(device, detached));
+      final accepted = _session.eventDevice(device, detached);
       if (accepted != null) stream.add(_AndroidDevice(accepted));
     } catch (error, stack) {
       if (!stream.isClosed && stream.hasListener) stream.addError(error, stack);
@@ -216,7 +192,7 @@ final class AndroidUsb {
   }
 
   /// Keeps the returned Java views, releasing only the temporary JNI array.
-  Future<Map<String, UsbDevice>> getDeviceList() async => _java(() {
+  Future<Map<String, UsbDevice>> getDeviceList() async {
     final array = _session.deviceList()!;
     try {
       final result = <String, UsbDevice>{};
@@ -234,7 +210,7 @@ final class AndroidUsb {
     } finally {
       array.release();
     }
-  });
+  }
 
   _AndroidDevice _device(UsbDevice device) {
     if (device is! _AndroidDevice) {
@@ -248,7 +224,7 @@ final class AndroidUsb {
   }
 
   Future<bool> hasPermission(UsbDevice device) async =>
-      _java(() => _session.hasPermission(_device(device).native));
+      _session.hasPermission(_device(device).native);
 
   Future<bool> requestPermission(UsbDevice device) async {
     final session = _session;
@@ -282,7 +258,7 @@ final class AndroidUsb {
       if (value == null) return null;
       final native = value.as(j.UsbHostProxy$Connection.type);
       try {
-        _java(native.checkResult);
+        native.checkResult();
         return _AndroidConnection(native);
       } catch (_) {
         native.release();
@@ -337,18 +313,18 @@ final class AndroidUsb {
     return pending.request.request;
   });
 
-  Future<int> deviceId(String name) async => _java(() {
+  Future<int> deviceId(String name) async {
     final string = name.toJString();
     try {
       return j.UsbDevice.getDeviceId(string);
     } finally {
       string.release();
     }
-  });
+  }
 
   Future<String?> deviceName(int id) async {
     _checkJniInt(id, 'id');
-    return _java(() => _string(j.UsbDevice.getDeviceName(id)));
+    return _string(j.UsbDevice.getDeviceName(id));
   }
 }
 
@@ -359,50 +335,49 @@ final class _AndroidDevice implements UsbDevice {
 
   @override
   bool operator ==(Object other) =>
-      other is _AndroidDevice && _java(() => native.equals(other.native));
+      other is _AndroidDevice && native.equals(other.native);
   @override
-  int get hashCode => _java(native.hashCode$1);
+  int get hashCode => native.hashCode$1();
   @override
-  String toString() => _java(native.toString);
+  String toString() => native.toString();
   @override
   UsbConfiguration getConfiguration(int index) {
     _checkJniInt(index, 'index');
-    return _java(() => _AndroidConfiguration(native.getConfiguration(index)!));
+    return _AndroidConfiguration(native.getConfiguration(index)!);
   }
   @override
-  int getConfigurationCount() => _java(() => native.configurationCount);
+  int getConfigurationCount() => native.configurationCount;
   @override
-  int getDeviceClass() => _java(() => native.deviceClass);
+  int getDeviceClass() => native.deviceClass;
   @override
-  int getDeviceId() => _java(() => native.deviceId);
+  int getDeviceId() => native.deviceId;
   @override
-  String getDeviceName() => _java(() => _string(native.deviceName)!);
+  String getDeviceName() => _string(native.deviceName)!;
   @override
-  int getDeviceProtocol() => _java(() => native.deviceProtocol);
+  int getDeviceProtocol() => native.deviceProtocol;
   @override
-  int getDeviceSubclass() => _java(() => native.deviceSubclass);
+  int getDeviceSubclass() => native.deviceSubclass;
   @override
   UsbInterface getInterface(int index) {
     _checkJniInt(index, 'index');
-    return _java(() => _AndroidInterface(native.getInterface(index)!));
+    return _AndroidInterface(native.getInterface(index)!);
   }
   @override
-  int getInterfaceCount() => _java(() => native.interfaceCount);
+  int getInterfaceCount() => native.interfaceCount;
   @override
-  String? getManufacturerName() =>
-      _java(() => _string(native.manufacturerName));
+  String? getManufacturerName() => _string(native.manufacturerName);
   @override
-  int getProductId() => _java(() => native.productId);
+  int getProductId() => native.productId;
   @override
-  String? getProductName() => _java(() => _string(native.productName));
+  String? getProductName() => _string(native.productName);
   @override
   Future<String?> getSerialNumber() => _call(native.serial, _resultString);
   @override
   int getSpeed() => _unsupportedAndroidFeature();
   @override
-  int getVendorId() => _java(() => native.vendorId);
+  int getVendorId() => native.vendorId;
   @override
-  String getVersion() => _java(() => _string(native.version)!);
+  String getVersion() => _string(native.version)!;
   @override
   bool isWinUsbSupported() => _unsupportedAndroidFeature();
 }
@@ -412,71 +387,71 @@ final class _AndroidConfiguration implements UsbConfiguration {
   final j.UsbHostProxy$Configuration native;
   _AndroidConfiguration(this.native);
   @override
-  String toString() => _java(native.toString);
+  String toString() => native.toString();
   @override
-  int getId() => _java(() => native.id);
+  int getId() => native.id;
   @override
   UsbInterface getInterface(int index) {
     _checkJniInt(index, 'index');
-    return _java(() => _AndroidInterface(native.getInterface(index)!));
+    return _AndroidInterface(native.getInterface(index)!);
   }
   @override
-  int getInterfaceCount() => _java(() => native.interfaceCount);
+  int getInterfaceCount() => native.interfaceCount;
   @override
-  int getMaxPower() => _java(() => native.maxPower);
+  int getMaxPower() => native.maxPower;
   @override
-  String? getName() => _java(() => _string(native.name));
+  String? getName() => _string(native.name);
   @override
-  bool isRemoteWakeup() => _java(() => native.isRemoteWakeup);
+  bool isRemoteWakeup() => native.isRemoteWakeup;
   @override
-  bool isSelfPowered() => _java(() => native.isSelfPowered);
+  bool isSelfPowered() => native.isSelfPowered;
 }
 
 final class _AndroidInterface implements UsbInterface {
   final j.UsbHostProxy$Interface native;
   _AndroidInterface(this.native);
   @override
-  String toString() => _java(native.toString);
+  String toString() => native.toString();
   @override
-  int getAlternateSetting() => _java(() => native.alternateSetting);
+  int getAlternateSetting() => native.alternateSetting;
   @override
   UsbEndpoint getEndpoint(int index) {
     _checkJniInt(index, 'index');
-    return _java(() => _AndroidEndpoint(native.getEndpoint(index)!));
+    return _AndroidEndpoint(native.getEndpoint(index)!);
   }
   @override
-  int getEndpointCount() => _java(() => native.endpointCount);
+  int getEndpointCount() => native.endpointCount;
   @override
-  int getId() => _java(() => native.id);
+  int getId() => native.id;
   @override
-  int getInterfaceClass() => _java(() => native.interfaceClass);
+  int getInterfaceClass() => native.interfaceClass;
   @override
-  int getInterfaceProtocol() => _java(() => native.interfaceProtocol);
+  int getInterfaceProtocol() => native.interfaceProtocol;
   @override
-  int getInterfaceSubclass() => _java(() => native.interfaceSubclass);
+  int getInterfaceSubclass() => native.interfaceSubclass;
   @override
-  String? getName() => _java(() => _string(native.name));
+  String? getName() => _string(native.name);
 }
 
 final class _AndroidEndpoint implements UsbEndpoint {
   final j.UsbHostProxy$Endpoint native;
   _AndroidEndpoint(this.native);
   @override
-  String toString() => _java(native.toString);
+  String toString() => native.toString();
   @override
-  int getAddress() => _java(() => native.address);
+  int getAddress() => native.address;
   @override
-  int getAttributes() => _java(() => native.attributes);
+  int getAttributes() => native.attributes;
   @override
-  int getDirection() => _java(() => native.direction);
+  int getDirection() => native.direction;
   @override
-  int getEndpointNumber() => _java(() => native.endpointNumber);
+  int getEndpointNumber() => native.endpointNumber;
   @override
-  int getInterval() => _java(() => native.interval);
+  int getInterval() => native.interval;
   @override
-  int getMaxPacketSize() => _java(() => native.maxPacketSize);
+  int getMaxPacketSize() => native.maxPacketSize;
   @override
-  int getType() => _java(() => native.type$1);
+  int getType() => native.type$1;
 }
 
 final class AndroidUsbRequest {
@@ -492,7 +467,7 @@ final class AndroidUsbRequest {
 
   UsbEndpoint? getEndpoint() {
     final binding = _binding;
-    return binding != null && _java(() => binding.native.isOpen)
+    return binding != null && binding.native.isOpen
         ? binding.endpoint
         : null;
   }
@@ -546,7 +521,7 @@ final class AndroidUsbRequest {
     _checkBindingStable();
     final native = _binding?.native;
     if (native == null) throw StateError('USB request is uninitialized');
-    final input = _java(() => native.input);
+    final input = native.input;
     final (bytes: bytes, count: count) = _prepareTransfer(
       buffer,
       offset,
@@ -618,11 +593,11 @@ final class _AndroidConnection implements UsbDeviceConnection {
   }
 
   @override
-  Future<int> getFileDescriptor() async => _java(native.fileDescriptor);
+  Future<int> getFileDescriptor() async => native.fileDescriptor();
 
   /// The copied bytes belong to Dart; Java owns the native connection and array.
   @override
-  Future<Uint8List?> getRawDescriptors() async => _java(() {
+  Future<Uint8List?> getRawDescriptors() async {
     final array = native.rawDescriptors();
     if (array == null) return null;
     try {
@@ -635,7 +610,7 @@ final class _AndroidConnection implements UsbDeviceConnection {
     } finally {
       array.release();
     }
-  });
+  }
   @override
   Future<String?> getSerial() => _call(native.serial, _resultString);
   @override
@@ -776,19 +751,10 @@ final class _AndroidConnection implements UsbDeviceConnection {
         'USB wait timeout must be non-negative',
       );
     }
-    try {
-      return await _call(
-        (callback) => native.requestWait(timeout ?? -1, callback),
-        AndroidUsb.instance._receiveRequest,
-      );
-    } on JThrowable catch (error) {
-      if (!error.isA(j.TimeoutException.type)) rethrow;
-      final message = error.message;
-      error.release();
-      throw TimeoutException(
-        message.isEmpty ? 'No USB request completed' : message,
-      );
-    }
+    return _call(
+      (callback) => native.requestWait(timeout ?? -1, callback),
+      AndroidUsb.instance._receiveRequest,
+    );
   }
 
   // WinUSB extensions remain unsupported on Android.

@@ -71,8 +71,7 @@ closes. Physical unplug is handled by the native removal notification.
 
 To select an alternate setting, first successfully claim the interface number,
 then pass the descriptor for the desired alternate to `setInterface()`. A
-missing claim throws
-`StateError('Not possible before claimInterface under Windows x64')`.
+missing claim throws `StateError`.
 On a claimed interface, `getCurrentAlternateSetting()` returns the live
 WinUSB value regardless of the alternate represented by the argument.
 [WinUSB alternate setting API](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_setcurrentalternatesetting)
@@ -101,9 +100,12 @@ configuration determine whether selective suspend is available.
 [set](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_setpowerpolicy),
 [power management](https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/winusb-power-management)
 
-Native read failures throw `StateError` with the Windows error code. These
-synchronous WinUSB calls run on the Windows thread pool. Release, close and
-detach wait for an admitted synchronous call before freeing its handle.
+Native read failures throw `UsbException`. Its `source` identifies the public
+operation and the WinUSB call, and `value` holds the original Win32 code when
+available. For example, a failed descriptor read reports
+`UsbDeviceConnection.getDescriptor/Windows/WinUsb_GetDescriptor/GetLastError`.
+These synchronous WinUSB calls run on the Windows thread pool. Release, close
+and detach wait for an admitted synchronous call before freeing its handle.
 
 ## Transfers and requests
 
@@ -205,15 +207,25 @@ cmake --build build/windows-tests --config Debug
 ctest --test-dir build/windows-tests -C Debug --output-on-failure
 ```
 
+CTest registers the descriptor test and nine separate session scenarios. To
+rerun one scenario, select it by name, for example:
+
+```powershell
+ctest --test-dir build/windows-tests -C Debug -R '^usb_session_transfer_routing_and_drain$' --output-on-failure
+```
+
 Build or run the [diagnostic example](../example/README.md#windows-x64) with
-Flutter and the Windows C++ toolchain. The Windows smoke test checks discovery,
-the public error contract and two independent logical connections when the
-host exposes a USB device. The Windows session integration test checks that
-replacing a live session closes both device event streams. The native session
-tests cover descriptor routing, power-policy byte values and detach during a
-descriptor read. On suitable hardware, verify claims, release, alternate
-settings, device and associated interface descriptors, and power-policy round
-trips. Composite hardware with multiple interfaces in one function is needed
+Flutter and the Windows C++ toolchain. The standard smoke test checks discovery
+and rejects the synthetic device paths. The selected-device case reads real
+metadata. The [FFI fixture tests](../example/README.md#windows-ffi-fixture)
+cover diagnostics, bulk and control slices, queued request lifecycle and
+device events without USB hardware. The native session tests cover descriptor
+recovery, routing, isolation across devices and functions, and notification
+ordering during discovery.
+
+On suitable hardware, verify claims, release, alternate settings, device and
+associated interface descriptors, and power policy round trips. Composite
+hardware with multiple interfaces in one function is needed
 to check shared handles and native exclusivity across connections. Verify EP0
 and endpoint policy round trips, device and associated-interface control, and
 direct and queued bulk and interrupt reads and writes. Check byte counts for

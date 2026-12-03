@@ -31,3 +31,7 @@ GeneratedPluginRegistrant.java
 # Operating system files.
 .DS_Store
 Thumbs.db
+
+# JVM crash reports and replay logs.
+hs_err_pid*.log
+replay_pid*.log

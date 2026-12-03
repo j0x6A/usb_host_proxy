@@ -5,8 +5,10 @@
 #include <flutter/plugin_registrar_windows.h>
 #include <flutter/standard_method_codec.h>
 
+#include <cstring>
 #include <exception>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 
 #include "dart_api_dl.h"
@@ -55,7 +57,13 @@ class Plugin : public flutter::Plugin {
         }
         result->Success(flutter::EncodableValue(session_id_));
       } catch (const std::exception& error) {
-        result->Error("usb_session", error.what());
+        const auto code = Win32ErrorCode(error);
+        if (code) {
+          result->Error("usb_session", error.what(),
+                        flutter::EncodableValue(static_cast<int64_t>(code)));
+        } else {
+          result->Error("usb_session", error.what());
+        }
       }
     });
   }
@@ -82,18 +90,22 @@ struct FfiReply {
   int32_t length;
   int64_t value;
   const uint8_t* data;
+  const char* error_source;
+  int32_t error_source_length;
 };
 
 struct OwnedReply : FfiReply {
   void Set(Reply reply) {
     if (reply.data.size() > std::numeric_limits<int32_t>::max()) {
-      reply = Error("Windows USB result is too large");
+      throw std::length_error("Windows USB result is too large");
     }
     status = static_cast<int32_t>(reply.status);
     length = static_cast<int32_t>(reply.data.size());
     value = reply.value;
     buffer = std::move(reply.data);
     data = buffer.data();
+    error_source = reply.error_source;
+    error_source_length = error_source ? static_cast<int32_t>(std::strlen(error_source)) : 0;
   }
 
   std::vector<uint8_t> buffer;
@@ -118,6 +130,11 @@ bool IsImmediate(Operation op) {
   }
 }
 
+// Submissions return a status or a negated Win32 error if scheduling failed.
+int64_t SubmissionValue(Status status, DWORD code) {
+  return code ? -static_cast<int64_t>(code) : static_cast<int64_t>(status);
+}
+
 }  // namespace
 }  // namespace usb_host_proxy
 
@@ -128,36 +145,40 @@ void UsbHostProxyPluginCApiRegisterWithRegistrar(
   windows->AddPlugin(std::make_unique<usb_host_proxy::Plugin>(windows->messenger()));
 }
 
-extern "C" USB_HOST_PROXY_EXPORT int32_t usb_host_proxy_bind(
+extern "C" USB_HOST_PROXY_EXPORT int64_t usb_host_proxy_bind(
     uint64_t id, void* dart_api, int64_t port, int64_t request) noexcept {
   using namespace usb_host_proxy;
   try {
     const auto session = FindSession(id);
-    if (!session) return static_cast<int32_t>(Status::invalid);
+    if (!session) return static_cast<int64_t>(Status::invalid);
     static std::once_flag initialized;
     static bool dart_ready = false;
     std::call_once(initialized, [dart_api] {
       dart_ready = Dart_InitializeApiDL(dart_api) == 0;
     });
-    if (!dart_ready) return static_cast<int32_t>(Status::native_error);
-    return static_cast<int32_t>(session->Bind(request, port));
+    if (!dart_ready) return static_cast<int64_t>(Status::native_error);
+    DWORD code = ERROR_SUCCESS;
+    const auto status = session->Bind(request, port, &code);
+    return SubmissionValue(status, code);
   } catch (...) {
   }
-  return static_cast<int32_t>(Status::native_error);
+  return static_cast<int64_t>(Status::native_error);
 }
 
-extern "C" USB_HOST_PROXY_EXPORT int32_t usb_host_proxy_submit(
+extern "C" USB_HOST_PROXY_EXPORT int64_t usb_host_proxy_submit(
     uint64_t id, int64_t request, int32_t op, int64_t subject, int64_t related,
     int32_t a, int32_t b) noexcept {
   using namespace usb_host_proxy;
   try {
     const auto session = FindSession(id);
-    return static_cast<int32_t>(session
+    DWORD code = ERROR_SUCCESS;
+    const auto status = session
         ? session->Submit(request, static_cast<Operation>(op),
-                          subject, related, a, b)
-        : Status::invalid);
+                          subject, related, a, b, &code)
+        : Status::invalid;
+    return SubmissionValue(status, code);
   } catch (...) {
-    return static_cast<int32_t>(Status::native_error);
+    return static_cast<int64_t>(Status::native_error);
   }
 }
 
@@ -167,18 +188,17 @@ extern "C" USB_HOST_PROXY_EXPORT usb_host_proxy::FfiReply* usb_host_proxy_call(
   using namespace usb_host_proxy;
   try {
     auto result = std::make_unique<OwnedReply>();
-    const auto session = FindSession(id);
-    const auto operation = static_cast<Operation>(op);
     try {
-      if (IsImmediate(operation)) {
-        result->Set(session ? session->Call(operation, subject, 0, a, b, c, d)
-                            : Reply{operation == Operation::connection_active
-                                        ? Status::ok : Status::invalid});
-      } else {
-        result->Set(Error("Windows USB operation requires asynchronous dispatch"));
+      const auto session = FindSession(id);
+      const auto operation = static_cast<Operation>(op);
+      if (!IsImmediate(operation)) {
+        throw std::logic_error("Windows USB operation requires asynchronous dispatch");
       }
+      result->Set(session ? session->Call(operation, subject, 0, a, b, c, d)
+                          : Reply{operation == Operation::connection_active
+                                      ? Status::ok : Status::invalid});
     } catch (const std::exception& error) {
-      result->Set(Error(error.what()));
+      result->Set(ExceptionReply(error, "usb_host_proxy_call"));
     }
     return result.release();
   } catch (...) {
@@ -201,7 +221,7 @@ extern "C" USB_HOST_PROXY_EXPORT void usb_host_proxy_free_buffer(
 }
 
 // Own the staging buffer even on session lookup or scheduling failure.
-extern "C" USB_HOST_PROXY_EXPORT int32_t usb_host_proxy_submit_io(
+extern "C" USB_HOST_PROXY_EXPORT int64_t usb_host_proxy_submit_io(
     uint64_t id, int64_t request, int32_t op, int64_t connection, int64_t device,
     int32_t configuration, int32_t interface_index, int32_t endpoint,
     uint64_t value, int64_t timeout, uint32_t length, uint8_t* buffer) noexcept {
@@ -211,12 +231,14 @@ extern "C" USB_HOST_PROXY_EXPORT int32_t usb_host_proxy_submit_io(
                         std::unique_ptr<uint8_t[]>(buffer)};
   try {
     const auto session = FindSession(id);
-    return static_cast<int32_t>(session
+    DWORD code = ERROR_SUCCESS;
+    const auto status = session
         ? session->SubmitIo(request, static_cast<Operation>(op), connection,
-                            std::move(arguments))
-        : Status::invalid);
+                            std::move(arguments), &code)
+        : Status::invalid;
+    return SubmissionValue(status, code);
   } catch (...) {
-    return static_cast<int32_t>(Status::native_error);
+    return static_cast<int64_t>(Status::native_error);
   }
 }
 

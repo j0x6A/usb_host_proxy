@@ -1,3 +1,12 @@
+## 0.7.0
+
+- `UsbException` now implements `Exception` and exposes `message`, optional
+  `value` and `source`. It replaces the previous `kind` and `code` API for
+  native failures reported by Windows. Inactive resources and missing claims
+  throw `StateError` on Windows.
+- Android propagates original Java failures as `JThrowable`, including Java
+  argument, state and timeout exceptions.
+
 ## 0.6.0
 
 - Implement Windows direct bulk, interrupt and control transfers through

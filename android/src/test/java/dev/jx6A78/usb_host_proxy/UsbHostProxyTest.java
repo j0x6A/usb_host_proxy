@@ -189,7 +189,7 @@ public class UsbHostProxyTest {
             Constructor<T> constructor = type.getDeclaredConstructor(
                 UsbHostProxy.Session.class, UsbHostProxy.Lifetime.class, descriptorType);
             constructor.setAccessible(true);
-            return constructor.newInstance(session, device.lifetime, descriptor);
+            return constructor.newInstance(session, device.lifetime(), descriptor);
         } catch (ReflectiveOperationException error) { throw new AssertionError(error); }
     }
 
@@ -608,12 +608,12 @@ public class UsbHostProxyTest {
     @Test public void detachClearsEverySnapshotBeforeNotifyingAndKeepsOnlyNameAndHash() {
         UsbDevice snapshot = sameNameDevice();
         UsbHostProxy.Device refreshed = session.deviceList()[0];
-        assertSame(device.lifetime, refreshed.lifetime);
+        assertSame(device.lifetime(), refreshed.lifetime());
         assertSame(usb, device.descriptor());
         assertSame(snapshot, refreshed.descriptor());
         UsbHostProxy.Events events = mock(UsbHostProxy.Events.class);
         doAnswer(call -> {
-            assertFalse(device.lifetime.isAlive());
+            assertFalse(device.lifetime().isAlive());
             assertNull(storedDescriptor(device));
             assertNull(storedDescriptor(refreshed));
             assertThrows(IllegalStateException.class, device::descriptor);
@@ -623,15 +623,15 @@ public class UsbHostProxyTest {
         session.listen(events);
         detachDevice();
         verify(events).detached(refreshed);
-        assertEquals(usb.getDeviceName(), device.lifetime.name);
-        assertEquals(usb.getDeviceName().hashCode(), device.lifetime.deviceHash);
+        assertEquals(usb.getDeviceName(), device.lifetime().name);
+        assertEquals(usb.getDeviceName().hashCode(), device.lifetime().deviceHash);
         assertEquals(0, session.deviceList().length);
         attachedDevices.put(usb.getDeviceName(), usb);
         UsbHostProxy.Device replacement = session.deviceList()[0];
-        assertNotSame(device.lifetime, replacement.lifetime);
-        assertTrue(replacement.lifetime.isAlive());
-        assertEquals(device.lifetime.name, replacement.lifetime.name);
-        assertEquals(device.lifetime.deviceHash, replacement.lifetime.deviceHash);
+        assertNotSame(device.lifetime(), replacement.lifetime());
+        assertTrue(replacement.lifetime().isAlive());
+        assertEquals(device.lifetime().name, replacement.lifetime().name);
+        assertEquals(device.lifetime().deviceHash, replacement.lifetime().deviceHash);
         assertThrows(IllegalStateException.class, device::descriptor);
     }
 
@@ -640,13 +640,13 @@ public class UsbHostProxyTest {
         UsbHostProxy.Device refreshed = session.deviceList()[0];
         attachedDevices.clear();
         assertEquals(0, session.deviceList().length);
-        assertFalse(device.lifetime.isAlive());
+        assertFalse(device.lifetime().isAlive());
         assertNull(storedDescriptor(device));
         assertNull(storedDescriptor(refreshed));
         sameNameDevice();
         UsbHostProxy.Device replacement = session.deviceList()[0];
         UsbHostProxy.detach(42);
-        assertFalse(replacement.lifetime.isAlive());
+        assertFalse(replacement.lifetime().isAlive());
         assertNull(storedDescriptor(replacement));
         assertThrows(IllegalStateException.class, replacement::descriptor);
     }
@@ -681,8 +681,8 @@ public class UsbHostProxyTest {
         attachedDevices.put(usb.getDeviceName(), usb);
         UsbHostProxy.Device replacement = session.deviceList()[0];
         assertNotSame(device, replacement);
-        assertEquals(device.lifetime.name, replacement.lifetime.name);
-        assertNotSame(device.lifetime, replacement.lifetime);
+        assertEquals(device.lifetime().name, replacement.lifetime().name);
+        assertNotSame(device.lifetime(), replacement.lifetime());
         verifyNoMoreInteractions(events);
     }
 
@@ -879,7 +879,7 @@ public class UsbHostProxyTest {
         verify(manager, times(2)).requestPermission(any(UsbDevice.class), any(PendingIntent.class));
     }
 
-    @Test public void permissionRepliesUseDistinctRequestsWithoutDeviceInstanceTokens() throws Exception {
+    @Test public void stalePermissionReplyCannotCompleteReplacementRequest() throws Exception {
         LinkedBlockingQueue<PendingIntent> requests = new LinkedBlockingQueue<>();
         doAnswer(call -> { requests.add(call.getArgument(1)); return null; })
             .when(manager).requestPermission(any(UsbDevice.class), any(PendingIntent.class));
@@ -890,7 +890,6 @@ public class UsbHostProxyTest {
         Intent oldReply = new Intent(shadowOf(oldIntent).getSavedIntent())
             .putExtra(UsbManager.EXTRA_DEVICE, usb)
             .putExtra(UsbManager.EXTRA_PERMISSION_GRANTED, true);
-        assertFalse(oldReply.hasExtra("deviceInstance"));
         detachDevice();
         assertEquals(false, oldPermission.await().value);
 
@@ -903,7 +902,6 @@ public class UsbHostProxyTest {
         Intent reply = new Intent(shadowOf(intent).getSavedIntent())
             .putExtra(UsbManager.EXTRA_DEVICE, replacementUsb)
             .putExtra(UsbManager.EXTRA_PERMISSION_GRANTED, true);
-        assertFalse(reply.hasExtra("deviceInstance"));
         assertNotEquals(oldReply.getIntExtra("request", -1), reply.getIntExtra("request", -1));
 
         context.sendBroadcast(oldReply);
@@ -1241,7 +1239,7 @@ public class UsbHostProxyTest {
         try {
             detachDevice();
             sameNameDevice();
-            assertNotSame(device.lifetime, session.deviceList()[0].lifetime);
+            assertNotSame(device.lifetime(), session.deviceList()[0].lifetime());
         }
         finally { unblock.countDown(); }
         assertTrue(opened.await().error instanceof IllegalStateException);
@@ -1339,25 +1337,28 @@ public class UsbHostProxyTest {
     }
 
     @Test public void sessionRestartClosesLateOpenAndSettlesItsCallbackOnlyOnce() throws Exception {
+        LinkedBlockingQueue<Runnable> tasks = holdWorkers();
         CountDownLatch entered = new CountDownLatch(1);
         CountDownLatch unblock = new CountDownLatch(1);
-        CountDownLatch cleaned = new CountDownLatch(1);
         when(manager.openDevice(usb)).thenAnswer(call -> {
             entered.countDown();
             assertTrue(unblock.await(10, TimeUnit.SECONDS));
             return nativeConnection;
         });
-        doAnswer(call -> { cleaned.countDown(); return null; }).when(nativeConnection).close();
         Result opened = new Result();
         session.open(device, opened);
-        assertTrue(entered.await(10, TimeUnit.SECONDS));
+        Thread worker = startWorker(tasks.remove());
         try {
+            assertTrue(entered.await(10, TimeUnit.SECONDS));
             UsbHostProxy.detach(42);
             assertTrue(opened.await().error instanceof IllegalStateException);
             UsbHostProxy.attach(context, 42);
             assertNotSame(session, UsbHostProxy.session(42));
-        } finally { unblock.countDown(); }
-        assertTrue(cleaned.await(10, TimeUnit.SECONDS));
+        } finally {
+            unblock.countDown();
+            worker.join(10_000);
+        }
+        assertFalse("The late open worker did not finish", worker.isAlive());
         assertEquals(1, opened.completions);
         verify(nativeConnection, times(1)).close();
     }
@@ -2397,7 +2398,7 @@ public class UsbHostProxyTest {
             assertEquals(false, permission.await().value);
             assertNull(permission.error);
         }
-        assertFalse(device.lifetime.isAlive());
+        assertFalse(device.lifetime().isAlive());
         assertNull(storedDescriptor(device));
         assertEquals(3, tasks.size()); // Serial, permission submission and one accepted close.
         assertTrue(ShadowLog.getLogsForTag("UsbHostProxy").stream()
@@ -2422,6 +2423,14 @@ public class UsbHostProxyTest {
         verify(rejectedNative, never()).close();
         verify(acceptedNative).close();
         assertTrue(((Set<?>) getField(session, "calls")).isEmpty());
+
+        if (!dispose) {
+            assertEquals(0, session.deviceList().length);
+            assertEquals(1, tasks.size());
+            tasks.remove().run();
+            verify(rejectedNative).close();
+            assertTrue(remaining.isEmpty());
+        }
         verifyNoMoreInteractions(events);
     }
 

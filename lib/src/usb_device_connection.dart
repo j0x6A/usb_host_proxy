@@ -12,8 +12,9 @@ import 'usb_request.dart';
 /// On Windows a logical connection opens its WinUSB functions as interfaces
 /// are claimed. It uses those handles for transfers, requests, descriptor
 /// reads, pipe operations and power policies.
-/// New implemented operations on a closed or detached connection fail with
-/// [StateError]. Results already completed by Java are preserved even if their
+/// New implemented operations on a closed or detached connection throw Java's
+/// `IllegalStateException` as `JThrowable` on Android and [StateError] on Windows.
+/// Results already completed by Java are preserved even if their
 /// Dart delivery occurs after detach. Unsupported members always fail with
 /// [UnsupportedError].
 ///
@@ -54,7 +55,7 @@ abstract class UsbDeviceConnection {
   /// Claims [intf] before transferring on its non-control endpoints.
   /// Android decides whether the claim is allowed, including repeated calls.
   /// [force] is forwarded unchanged, not a guarantee of success. Native booleans
-  /// and exceptions are preserved through the existing error translation.
+  /// and Java exceptions are preserved.
   /// On Windows the corresponding WinUSB function is opened as needed. Passing
   /// `force: true` throws [UnsupportedError].
   Future<bool> claimInterface(UsbInterface intf, {bool force = false});
@@ -125,24 +126,26 @@ abstract class UsbDeviceConnection {
 
   /// Waits for a completed request queued on any endpoint of this connection.
   ///
-  /// [timeout] is in milliseconds. Null waits indefinitely. A timeout throws
-  /// [TimeoutException] and leaves transfers queued. A successful result is the
-  /// original request object with its length and IN bytes updated.
+  /// [timeout] is in milliseconds. Null waits indefinitely. A timeout leaves
+  /// transfers queued. A successful result is the original request object with
+  /// its length and IN bytes updated.
   /// On Android, a zero timeout calls the framework once if an outstanding
   /// transfer is unreserved. A positive timeout includes waiting for a
   /// reservation, then passes the remaining budget to Android. A null result
-  /// indicates a native wait error.
-  /// On Windows, zero polls the completion queue. A failed or canceled I/O
-  /// completion still returns its request, with a null transferred length.
+  /// indicates a native wait error. A timeout throws Java's `TimeoutException`
+  /// as `JThrowable`.
+  /// On Windows, zero polls the completion queue. Expiry throws [TimeoutException].
+  /// A failed or canceled I/O completion returns its request, with a null length.
   Future<UsbRequest?> requestWait({int? timeout});
 
   /// Closes the connection.
   ///
   /// Android close is idempotent. Scheduling it rejects work that has not
   /// passed its final lifecycle check under shared native access.
-  /// Close wakes request waiters waiting for a reservation with [StateError]
-  /// and attempts to cancel outstanding requests before waiting for admitted
-  /// native calls to return. A bulk or control transfer with timeout zero can
+  /// Close wakes request waiters waiting for a reservation with Java's
+  /// `IllegalStateException` as `JThrowable` and attempts to cancel outstanding
+  /// requests before waiting for admitted native calls to return.
+  /// A bulk or control transfer with timeout zero can
   /// still keep close pending indefinitely. Close receives available leftover
   /// completions before releasing the native connection.
   /// This releases the plugin's references. Some Android implementations may
@@ -167,7 +170,8 @@ abstract class UsbDeviceConnection {
   /// Returns the active alternate setting of [intf] in WinUSB.
   ///
   /// This queries the claimed interface. `UsbInterface.getAlternateSetting()`
-  /// describes the supplied descriptor. On Android this throws
+  /// describes the supplied descriptor. A WinUSB query failure throws
+  /// `UsbException`. On Android this throws
   /// [UnsupportedError].
   Future<int> getCurrentAlternateSetting(UsbInterface intf);
 
@@ -179,7 +183,7 @@ abstract class UsbDeviceConnection {
   /// for the claimed [intf]. [languageId] selects the language for string
   /// descriptors. [length] is the buffer capacity in bytes.
   ///
-  /// Returns the bytes reported by WinUSB and throws [StateError] on native
+  /// Returns the bytes reported by WinUSB and throws `UsbException` on native
   /// failure. Throws [UnsupportedError] on Android.
   Future<Uint8List> getDescriptor(
     UsbInterface intf,
@@ -197,7 +201,7 @@ abstract class UsbDeviceConnection {
   /// disabled. `UsbConstants.SUSPEND_DELAY` uses a little-endian unsigned
   /// 32-bit value in milliseconds.
   ///
-  /// Throws [StateError] on native failure and [UnsupportedError] on Android.
+  /// Throws `UsbException` on native failure and [UnsupportedError] on Android.
   Future<Uint8List> getPowerPolicy(UsbInterface intf, int policyType);
 
   /// Sets a power policy on the WinUSB function that owns [intf].

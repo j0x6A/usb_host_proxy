@@ -134,6 +134,32 @@ void main() {
     expect(connection.closes, 1);
   }, variant: TargetPlatformVariant({TargetPlatform.windows}));
 
+  testWidgets('Windows refresh recovers the selected device interfaces', (
+    tester,
+  ) async {
+    first.interfaceCountError = true;
+    await launch(tester);
+    await select(tester, 'A');
+    await press(tester, 'open');
+
+    DropdownButton<int> selector() =>
+        tester.widget<DropdownButton<int>>(find.byKey(const Key('interfaces')));
+
+    expect(selector().items!.map((item) => item.value), [-1]);
+    first.interfaceCountError = false;
+    await press(tester, 'refresh');
+    expect(find.text('Selected: A'), findsOneWidget);
+    expect(selector().items!.map((item) => item.value), [-1, 0, 1]);
+    expect(selector().value, -1);
+    expect(find.text('Connection: Open'), findsOneWidget);
+    expect(manager.opens, 1);
+    expect(connection.closes, 0);
+    await selectInterface(tester, 1);
+    await press(tester, 'claim');
+    expect(connection.lastInterface, same(first.interfaces[1]));
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant({TargetPlatform.windows}));
+
   testWidgets(
     'Enumerates automatically, handles empty state and attach refresh',
     (tester) async {
@@ -498,7 +524,12 @@ void main() {
       await select(tester, 'A');
       expect(find.textContaining('VID 0x1111 / PID 0x2222'), findsWidgets);
       expect(find.textContaining('Product name error:'), findsWidgets);
-      expect(find.textContaining('Descriptor error:'), findsOneWidget);
+      expect(
+        find.text('Product: Descriptor error: Bad state: product unavailable'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Configuration 0: value 1'), findsOneWidget);
+      expect(find.textContaining('Endpoint 0x0081'), findsWidgets);
       expect(find.text('Permission: not granted'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
@@ -800,14 +831,7 @@ void main() {
       Map<String, Rect> geometry() => {
         for (final key in keys) key: tester.getRect(find.byKey(Key(key))),
       };
-      List<Type> sections() =>
-          (tester.widget<ListView>(find.byType(ListView).first).childrenDelegate
-                  as SliverChildListDelegate)
-              .children
-              .map((widget) => widget.runtimeType)
-              .toList();
       final initial = geometry();
-      final structure = sections();
       expect(
         Theme.of(tester.element(find.byKey(const Key('open')))).platform,
         TargetPlatform.android,
@@ -830,7 +854,6 @@ void main() {
       final descriptorPosition = descriptors.position;
       void expectStable() {
         expect(geometry(), initial);
-        expect(sections(), structure);
         expect(console.position, same(consolePosition));
         expect(raw.position, same(rawPosition));
         expect(descriptors.position, same(descriptorPosition));
@@ -970,6 +993,11 @@ void main() {
         find.textContaining('Interface descriptor error:'),
         findsOneWidget,
       );
+      expect(
+        find.textContaining('Interface descriptor 0: Descriptor error:'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Interface 0, alt 1:'), findsOneWidget);
       expect(enabled(tester, 'claim'), isFalse);
       expect(enabled(tester, 'release'), isFalse);
       opened.complete(connection);
@@ -1572,6 +1600,7 @@ class FakeDevice implements UsbDevice {
 
   /// Independent optional-string failure, leaving VID/PID readable.
   bool productError = false;
+  bool interfaceCountError = false;
 
   /// Optional long display text for geometry tests, not cached production metadata.
   String? productName;
@@ -1613,7 +1642,11 @@ class FakeDevice implements UsbDevice {
   @override
   UsbConfiguration getConfiguration(int index) => FakeConfiguration(interfaces);
   @override
-  int getInterfaceCount() => interfaces.length;
+  int getInterfaceCount() {
+    if (interfaceCountError) throw StateError('interfaces unavailable');
+    return interfaces.length;
+  }
+
   @override
   UsbInterface getInterface(int index) => interfaces[index];
   @override

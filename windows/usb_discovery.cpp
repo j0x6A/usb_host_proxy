@@ -1,4 +1,5 @@
 #include "usb_discovery.h"
+#include "usb_error.h"
 
 #include <windows.h>
 #include <cfg.h>
@@ -45,9 +46,10 @@ struct DevicePath {
   std::wstring path;
 };
 
-void ThrowWindowsError(DWORD error, const char* operation) {
-  throw std::system_error(static_cast<int>(error), std::system_category(),
-                          operation);
+[[noreturn]] void ThrowWindowsError(DWORD error, const char* source) {
+  const auto message = error ? std::system_category().message(static_cast<int>(error))
+                             : std::string("Windows USB discovery failed");
+  throw NativeFailure(message.c_str(), source, error);
 }
 
 bool InterfaceDisappeared(DWORD error) {
@@ -59,7 +61,7 @@ std::vector<DevicePath> EnumerateInterfaces(const GUID& class_guid) {
   DeviceInfoSet devices(SetupDiGetClassDevsW(
       &class_guid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE));
   if (devices.get() == INVALID_HANDLE_VALUE) {
-    ThrowWindowsError(GetLastError(), "SetupDiGetClassDevsW");
+    ThrowWindowsError(GetLastError(), "SetupDiGetClassDevsW/GetLastError");
   }
 
   std::vector<DevicePath> result;
@@ -70,7 +72,7 @@ std::vector<DevicePath> EnumerateInterfaces(const GUID& class_guid) {
                                      index, &interface_data)) {
       const auto error = GetLastError();
       if (error == ERROR_NO_MORE_ITEMS) break;
-      ThrowWindowsError(error, "SetupDiEnumDeviceInterfaces");
+      ThrowWindowsError(error, "SetupDiEnumDeviceInterfaces/GetLastError");
     }
     if ((interface_data.Flags & SPINT_ACTIVE) == 0) continue;
 
@@ -80,10 +82,11 @@ std::vector<DevicePath> EnumerateInterfaces(const GUID& class_guid) {
     const auto probe_error = GetLastError();
     if (InterfaceDisappeared(probe_error)) continue;
     if (probe_error != ERROR_INSUFFICIENT_BUFFER) {
-      ThrowWindowsError(probe_error, "SetupDiGetDeviceInterfaceDetailW");
+      ThrowWindowsError(probe_error, "SetupDiGetDeviceInterfaceDetailW/GetLastError");
     }
     if (length < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)) {
-      ThrowWindowsError(ERROR_INVALID_DATA, "SetupDiGetDeviceInterfaceDetailW");
+      throw NativeFailure("SetupDiGetDeviceInterfaceDetailW returned an invalid buffer size",
+                          "SetupDiGetDeviceInterfaceDetailW/size");
     }
     auto bytes = std::make_unique<uint8_t[]>(length);
     auto* detail = new (bytes.get()) SP_DEVICE_INTERFACE_DETAIL_DATA_W{};
@@ -94,7 +97,7 @@ std::vector<DevicePath> EnumerateInterfaces(const GUID& class_guid) {
                                          detail, length, nullptr, &device_data)) {
       const auto error = GetLastError();
       if (InterfaceDisappeared(error)) continue;
-      ThrowWindowsError(error, "SetupDiGetDeviceInterfaceDetailW");
+      ThrowWindowsError(error, "SetupDiGetDeviceInterfaceDetailW/GetLastError");
     }
     result.push_back({device_data.DevInst, detail->DevicePath});
   }

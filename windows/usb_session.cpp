@@ -1,4 +1,5 @@
 #include "usb_session.h"
+#include "usb_error.h"
 
 #include <winusb.h>
 #include <realtimeapiset.h>
@@ -11,9 +12,16 @@
 #include <limits>
 #include <list>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 #include "dart_api_dl.h"
+
+#ifdef USB_HOST_PROXY_FFI_TEST
+namespace usb_fixture {
+void RecordWaitRegistration() noexcept;
+}  // namespace usb_fixture
+#endif
 
 namespace usb_host_proxy {
 namespace {
@@ -41,7 +49,8 @@ bool Post(int64_t port, Dart_CObject* (&values)[N]) {
 }
 
 bool PostReply(int64_t port, int64_t id, Status code, int64_t number,
-               const uint8_t* bytes, size_t size, int64_t token = 0) {
+                const uint8_t* bytes, size_t size, int64_t token = 0,
+                const char* error_source = nullptr) {
   auto kind = DartInt(static_cast<int64_t>(Message::reply));
   auto request = DartInt(id);
   auto status = DartInt(static_cast<int32_t>(code));
@@ -55,13 +64,19 @@ bool PostReply(int64_t port, int64_t id, Status code, int64_t number,
     data.value.as_typed_data.length = static_cast<intptr_t>(size);
     data.value.as_typed_data.values = bytes;
   }
-  Dart_CObject* values[] = {&kind, &request, &status, &value, &data, &transfer};
+  Dart_CObject source{};
+  source.type = Dart_CObject_kNull;
+  if (error_source) {
+    source.type = Dart_CObject_kString;
+    source.value.as_string = const_cast<char*>(error_source);
+  }
+  Dart_CObject* values[] = {&kind, &request, &status, &value, &data, &transfer, &source};
   return Post(port, values);
 }
 
 bool PostReply(int64_t port, int64_t id, const Reply& reply) {
   return PostReply(port, id, reply.status, reply.value, reply.data.data(),
-                   reply.data.size());
+                    reply.data.size(), 0, reply.error_source);
 }
 
 Reply Number(int64_t value) { return {Status::ok, value, {}}; }
@@ -118,42 +133,38 @@ FILETIME RelativeTime(uint64_t milliseconds) {
   return {static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
 }
 
-std::optional<UCHAR> CurrentAlternate(WINUSB_INTERFACE_HANDLE handle) {
+UCHAR CurrentAlternate(WINUSB_INTERFACE_HANDLE handle) {
   UCHAR setting = 0;
-  if (!WinUsb_GetCurrentAlternateSetting(handle, &setting)) return std::nullopt;
+  if (!WinUsb_GetCurrentAlternateSetting(handle, &setting)) {
+    throw NativeFailure("Could not read the WinUSB alternate setting",
+                        "WinUsb_GetCurrentAlternateSetting/GetLastError", GetLastError());
+  }
   return setting;
-}
-
-Reply AlternateReadError(DWORD error) {
-  return Error("Could not read the WinUSB alternate setting (Windows error " +
-               std::to_string(error) + ")");
 }
 
 // A complete configuration snapshot names every alternate. With only one
 // setting for this interface there is no alternate to disambiguate.
-Reply ActiveInterface(const Configuration& config, UCHAR number,
-                      WINUSB_INTERFACE_HANDLE handle, const Interface*& active) {
+const Interface& ActiveInterface(const Configuration& config, UCHAR number,
+                                 WINUSB_INTERFACE_HANDLE handle) {
   const Interface* first = nullptr;
   for (const auto& intf : config.interfaces) {
     if (intf.number != number) continue;
     if (first) {
       const auto alternate = CurrentAlternate(handle);
-      if (!alternate) return AlternateReadError(GetLastError());
       for (const auto& candidate : config.interfaces) {
         if (candidate.number == number &&
-            candidate.alternate_setting == *alternate) {
-          active = &candidate;
-          return {};
+            candidate.alternate_setting == alternate) {
+          return candidate;
         }
       }
-      return Error("Active WinUSB alternate setting " + std::to_string(*alternate) +
-                   " is missing from the USB configuration descriptor");
+      const auto message = "Active WinUSB alternate setting " + std::to_string(alternate) +
+                           " is missing from the USB configuration descriptor";
+      throw NativeFailure(message.c_str(), "ActiveInterface");
     }
     first = &intf;
   }
-  if (!first) return Error("Could not locate the active USB interface");
-  active = first;
-  return {};
+  if (!first) throw NativeFailure("Could not locate the active USB interface", "ActiveInterface");
+  return *first;
 }
 
 int InterfaceNumber(WINUSB_INTERFACE_HANDLE handle) {
@@ -266,14 +277,14 @@ Reply ReadDescriptor(const Device& device, Operation op, int32_t a, int32_t b,
       case 7: return Number(device.configurations.size());
       case 8: break;
       case 9: return Number(device.speed);
-      default: return Error("Unknown device descriptor field");
+      default: throw NativeFailure("Unknown device descriptor field", "ReadDescriptor");
     }
   }
   if (op == Operation::device_string) {
     switch (a) {
       case 0: return Text(device.manufacturer);
       case 1: return Text(device.product);
-      default: return Error("Unknown device string descriptor field");
+      default: throw NativeFailure("Unknown device string descriptor field", "ReadDescriptor");
     }
   }
   if (op == Operation::device_int || op == Operation::interface_position) {
@@ -281,7 +292,9 @@ Reply ReadDescriptor(const Device& device, Operation op, int32_t a, int32_t b,
     int64_t count = 0;
     for (size_t index = 0; index < device.configurations.size(); ++index) {
       const auto& configuration = device.configurations[index].descriptor;
-      if (!configuration) return Error("USB configuration descriptor unavailable");
+      if (!configuration) {
+        throw NativeFailure("USB configuration descriptor unavailable", "ReadDescriptor");
+      }
       const auto size = static_cast<int64_t>(configuration->interfaces.size());
       if (op == Operation::interface_position && a < count + size) {
         return Number((static_cast<int64_t>(index) << 32) | (a - count));
@@ -292,7 +305,9 @@ Reply ReadDescriptor(const Device& device, Operation op, int32_t a, int32_t b,
   }
   const auto* configuration = At(device.configurations, a);
   if (!configuration) return {Status::range};
-  if (!configuration->descriptor) return Error("USB configuration descriptor unavailable");
+  if (!configuration->descriptor) {
+    throw NativeFailure("USB configuration descriptor unavailable", "ReadDescriptor");
+  }
   const auto& config = *configuration->descriptor;
   if (op == Operation::configuration_int) {
     switch (b) {
@@ -300,7 +315,7 @@ Reply ReadDescriptor(const Device& device, Operation op, int32_t a, int32_t b,
       case 1: return Number(config.attributes);
       case 2: return Number(config.max_power_ma);
       case 3: return Number(config.interfaces.size());
-      default: return Error("Unknown configuration descriptor field");
+      default: throw NativeFailure("Unknown configuration descriptor field", "ReadDescriptor");
     }
   }
   if (op == Operation::configuration_name) return Text(config.name);
@@ -314,7 +329,7 @@ Reply ReadDescriptor(const Device& device, Operation op, int32_t a, int32_t b,
       case 3: return Number(interface->subclass);
       case 4: return Number(interface->protocol);
       case 5: return Number(interface->endpoints.size());
-      default: return Error("Unknown interface descriptor field");
+      default: throw NativeFailure("Unknown interface descriptor field", "ReadDescriptor");
     }
   }
   if (op == Operation::interface_name) return Text(interface->name);
@@ -325,14 +340,40 @@ Reply ReadDescriptor(const Device& device, Operation op, int32_t a, int32_t b,
     case 1: return Number(endpoint->attributes);
     case 2: return Number(endpoint->max_packet_size);
     case 3: return Number(endpoint->interval);
-    default: return Error("Unknown endpoint descriptor field");
+    default: throw NativeFailure("Unknown endpoint descriptor field", "ReadDescriptor");
   }
 }
 
 }  // namespace
 
-Reply Error(std::string_view message) {
-  return {Status::native_error, 0, {message.begin(), message.end()}};
+DWORD Win32ErrorCode(const std::exception& error) noexcept {
+  const auto* system = dynamic_cast<const std::system_error*>(&error);
+  if (!system || system->code().category() != std::system_category()) return ERROR_SUCCESS;
+  return static_cast<DWORD>(system->code().value());
+}
+
+Reply ExceptionReply(const std::exception& error, const char* boundary) {
+  Reply reply{Status::native_error, 0, {}, boundary};
+  if (const auto* failure = dynamic_cast<const NativeFailure*>(&error)) {
+    reply.value = failure->value;
+    reply.error_source = failure->source;
+  } else if (const auto* system = dynamic_cast<const std::system_error*>(&error)) {
+    const auto& code = system->code();
+    if (code.category() == std::system_category()) {
+      reply.value = static_cast<DWORD>(code.value());
+      reply.error_source = "std::system_error/Win32";
+    } else {
+      reply.value = code.value();
+      reply.error_source = code.category().name();
+    }
+  }
+  try {
+    const std::string_view message(error.what());
+    reply.data.assign(message.begin(), message.end());
+  } catch (...) {
+    // Keep the source and code if copying the diagnostic text fails.
+  }
+  return reply;
 }
 
 struct UsbSession::DeviceState {
@@ -381,7 +422,9 @@ struct UsbSession::Connection {
     const auto descriptors = device->Descriptors();
     if (closing || !device->valid) return {Status::invalid};
     if (op == Operation::raw && !descriptors) return {Status::absent};
-    if (information && !descriptors) return Error("USB device descriptor unavailable");
+    if (information && !descriptors) {
+      throw NativeFailure("USB device descriptor unavailable", "Connection::Call");
+    }
     if (op == Operation::serial) return Text(descriptors->serial);
     if (op == Operation::raw) {
       auto bytes = descriptors->RawDescriptors();
@@ -389,8 +432,8 @@ struct UsbSession::Connection {
     }
     const Configuration* config = nullptr;
     const Interface* interface = nullptr;
-    auto resolved = ResolveInterface(descriptors.get(), a, b, config, interface);
-    if (resolved.status != Status::ok) return resolved;
+    const auto status = ResolveInterface(descriptors.get(), a, b, config, interface);
+    if (status != Status::ok) return {status};
     const auto number = interface->number;
     const auto value = config->value;
     if (op == Operation::claim) return Claim(number, value);
@@ -403,9 +446,7 @@ struct UsbSession::Connection {
       return Number(WinUsb_SetCurrentAlternateSetting(
           handle, interface->alternate_setting) != FALSE);
     }
-    const auto setting = CurrentAlternate(handle);
-    if (setting) return Number(*setting);
-    return AlternateReadError(GetLastError());
+    return Number(CurrentAlternate(handle));
   }
 
   std::optional<Reply> CallIo(int64_t request, Operation op, IoArguments& args) {
@@ -415,8 +456,8 @@ struct UsbSession::Connection {
     std::lock_guard lock(mutex);
     if (!IsActive()) return Reply{Status::invalid};
     Route route{};
-    const auto resolved = Resolve(op, args, route);
-    if (resolved.status != Status::ok) return resolved;
+    const auto status = Resolve(op, args, route);
+    if (status != Status::ok) return Reply{status};
     if (op == Operation::transfer || op == Operation::control ||
         op == Operation::queue) {
       return Issue(request, op, args, route);
@@ -442,7 +483,9 @@ struct UsbSession::Connection {
                                  static_cast<ULONG>(args.value), &size, &value)) {
           return Reply{Status::absent};
         }
-        if (size > sizeof(value)) return Error("Invalid WinUSB pipe policy size");
+        if (size > sizeof(value)) {
+          throw NativeFailure("Invalid WinUSB pipe policy size", "WinUsb_GetPipePolicy/size");
+        }
         const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
         return Reply{Status::ok, 0, {bytes, bytes + size}};
       }
@@ -453,11 +496,12 @@ struct UsbSession::Connection {
         if (!WinUsb_GetDescriptor(route.handle, static_cast<UCHAR>(args.value >> 8),
             static_cast<UCHAR>(args.value), static_cast<USHORT>(args.value >> 16),
             bytes.empty() ? &empty : bytes.data(), args.length, &size)) {
-          const auto error = GetLastError();
-          return Error("Could not read the WinUSB descriptor (Windows error " +
-                       std::to_string(error) + ")");
+          throw NativeFailure("Could not read the WinUSB descriptor",
+                              "WinUsb_GetDescriptor/GetLastError", GetLastError());
         }
-        if (size > bytes.size()) return Error("Invalid WinUSB descriptor size");
+        if (size > bytes.size()) {
+          throw NativeFailure("Invalid WinUSB descriptor size", "WinUsb_GetDescriptor/size");
+        }
         bytes.resize(size);
         return Reply{Status::ok, 0, std::move(bytes)};
       }
@@ -468,11 +512,12 @@ struct UsbSession::Connection {
             policy == AUTO_SUSPEND ? sizeof(UCHAR) : sizeof(value));
         ULONG size = capacity;
         if (!WinUsb_GetPowerPolicy(route.handle, policy, &size, &value)) {
-          const auto error = GetLastError();
-          return Error("Could not read the WinUSB power policy (Windows error " +
-                       std::to_string(error) + ")");
+          throw NativeFailure("Could not read the WinUSB power policy",
+                              "WinUsb_GetPowerPolicy/GetLastError", GetLastError());
         }
-        if (size > capacity) return Error("Invalid WinUSB power policy size");
+        if (size > capacity) {
+          throw NativeFailure("Invalid WinUSB power policy size", "WinUsb_GetPowerPolicy/size");
+        }
         const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
         return Reply{Status::ok, 0, {bytes, bytes + size}};
       }
@@ -483,7 +528,7 @@ struct UsbSession::Connection {
             args.length, args.buffer ? args.buffer.get() : &empty) != FALSE);
       }
       default:
-        return Error("Unknown Windows USB I/O operation");
+        throw NativeFailure("Unknown Windows USB I/O operation", "Connection::CallIo");
     }
   }
 
@@ -574,29 +619,33 @@ struct UsbSession::Connection {
     return nullptr;
   }
 
-  static Reply ResolveInterface(const Device* descriptors, int32_t configuration_index,
-                                int32_t interface_index, const Configuration*& configuration,
-                                const Interface*& intf) {
-    if (!descriptors) return Error("USB device descriptor unavailable");
+  static Status ResolveInterface(const Device* descriptors, int32_t configuration_index,
+                                 int32_t interface_index, const Configuration*& configuration,
+                                 const Interface*& intf) {
+    if (!descriptors) {
+      throw NativeFailure("USB device descriptor unavailable", "Connection::ResolveInterface");
+    }
     const auto* config = At(descriptors->configurations, configuration_index);
-    if (!config) return {Status::range};
-    if (!config->descriptor) return Error("USB configuration descriptor unavailable");
+    if (!config) return Status::range;
+    if (!config->descriptor) {
+      throw NativeFailure("USB configuration descriptor unavailable", "Connection::ResolveInterface");
+    }
     configuration = &*config->descriptor;
     intf = At(configuration->interfaces, interface_index);
-    return {intf ? Status::ok : Status::range};
+    return intf ? Status::ok : Status::range;
   }
 
-  Reply Resolve(Operation op, const IoArguments& args, Route& route) {
+  Status Resolve(Operation op, const IoArguments& args, Route& route) {
     const auto descriptors = device->Descriptors();
     if (op == Operation::control) {
       return ResolveControl(descriptors.get(), args, route);
     }
-    if (args.device != device->id) return {Status::foreign};
+    if (args.device != device->id) return Status::foreign;
     const Configuration* config = nullptr;
     const Interface* intf = nullptr;
-    auto resolved = ResolveInterface(descriptors.get(), args.configuration,
-                                     args.interface_index, config, intf);
-    if (resolved.status != Status::ok) return resolved;
+    const auto status = ResolveInterface(descriptors.get(), args.configuration,
+                                         args.interface_index, config, intf);
+    if (status != Status::ok) return status;
     const bool ep0 = args.endpoint == -1 &&
         (op == Operation::get_pipe_policy || op == Operation::set_pipe_policy);
     const bool descriptor = op == Operation::get_descriptor;
@@ -605,69 +654,69 @@ struct UsbSession::Connection {
         (descriptor && (descriptor_type == USB_DEVICE_DESCRIPTOR_TYPE ||
                         descriptor_type == USB_CONFIGURATION_DESCRIPTOR_TYPE));
     auto* function = FindClaim(intf->number, config->value, ep0 || primary);
-    if (!function) return {Status::preclaim};
+    if (!function) return Status::preclaim;
     if (primary) {
       route = {function, function->primary.get(), -1, 0};
-      return {};
+      return Status::ok;
     }
     const auto handle = function->Handle(intf->number);
     if (ep0 || descriptor) {
       route = {function, handle, intf->number, 0};
-      return {};
+      return Status::ok;
     }
     const auto* endpoint = At(intf->endpoints, args.endpoint);
-    if (!endpoint) return {Status::range};
-    const Interface* active_intf = nullptr;
-    resolved = ActiveInterface(*config, intf->number, handle, active_intf);
-    if (resolved.status != Status::ok) return resolved;
-    if (active_intf != intf) {
-      return Error("USB endpoint is not in the active alternate setting");
+    if (!endpoint) return Status::range;
+    if (&ActiveInterface(*config, intf->number, handle) != intf) {
+      throw NativeFailure("USB endpoint is not in the active alternate setting", "Connection::Resolve");
     }
     if (op == Operation::transfer || op == Operation::queue) {
       const auto type = endpoint->attributes & USB_ENDPOINT_TYPE_MASK;
       if (type != USB_ENDPOINT_TYPE_BULK && type != USB_ENDPOINT_TYPE_INTERRUPT) {
-        return {Status::argument};
+        return Status::argument;
       }
     }
     route = {function, handle, intf->number, endpoint->address};
-    return {};
+    return Status::ok;
   }
 
-  Reply ResolveControl(const Device* descriptors, const IoArguments& args,
-                       Route& route) const {
+  Status ResolveControl(const Device* descriptors, const IoArguments& args,
+                        Route& route) const {
     const auto recipient = args.value & 0x1f;
     const auto target = static_cast<UCHAR>(args.value >> 32);
     const bool addressed_pipe = recipient == 2 && (target & 0x7f) != 0;
     const bool primary = recipient != 1 && !addressed_pipe;
     if (args.device) {
-      if (args.device != device->id) return {Status::foreign};
+      if (args.device != device->id) return Status::foreign;
       const Configuration* config = nullptr;
       const Interface* intf = nullptr;
-      auto resolved = ResolveInterface(descriptors, args.configuration,
-                                       args.interface_index, config, intf);
-      if (resolved.status != Status::ok) return resolved;
+      const auto status = ResolveInterface(descriptors, args.configuration,
+                                           args.interface_index, config, intf);
+      if (status != Status::ok) return status;
       auto* function = FindClaim(intf->number, config->value, primary);
-      if (!function) return {Status::preclaim};
+      if (!function) return Status::preclaim;
       const auto handle = function->Handle(intf->number);
-      if (addressed_pipe) {
-        const Interface* active_intf = nullptr;
-        resolved = ActiveInterface(*config, intf->number, handle, active_intf);
-        if (resolved.status != Status::ok) return resolved;
-        if (!HasPipe(*active_intf, target)) return {Status::argument};
+      if (addressed_pipe && !HasPipe(ActiveInterface(*config, intf->number, handle), target)) {
+        return Status::argument;
       }
       route = primary ? Route{function, function->primary.get(), -1, 0}
                       : Route{function, handle, intf->number, 0};
-      return {};
+      return Status::ok;
     }
     Function* selected = nullptr;
     for (const auto& item : functions) {
       auto* function = item.get();
       if (function->Retiring()) continue;
       if (primary) {
-        if (selected) return Error("Several WinUSB functions are open; supply winUsbInterface");
+        if (selected) {
+          throw NativeFailure("Several WinUSB functions are open; supply winUsbInterface",
+                              "Connection::ResolveControl");
+        }
         selected = function;
       } else if (!addressed_pipe && function->IsClaimed(target)) {
-        if (route.function) return Error("USB interface is ambiguous; supply winUsbInterface");
+        if (route.function) {
+          throw NativeFailure("USB interface is ambiguous; supply winUsbInterface",
+                              "Connection::ResolveControl");
+        }
         route = {function, function->Handle(target), target, 0};
       } else if (addressed_pipe && descriptors) {
         for (const auto& config : descriptors->configurations) {
@@ -679,19 +728,18 @@ struct UsbSession::Connection {
                 !HasPipe(intf, target)) continue;
             checked.set(intf.number);
             const auto handle = function->Handle(intf.number);
-            const Interface* active_intf = nullptr;
-            auto resolved = ActiveInterface(*config.descriptor, intf.number, handle,
-                                            active_intf);
-            if (resolved.status != Status::ok) return resolved;
-            if (!HasPipe(*active_intf, target)) continue;
-            if (route.function) return Error("USB endpoint is ambiguous; supply winUsbInterface");
+            if (!HasPipe(ActiveInterface(*config.descriptor, intf.number, handle), target)) continue;
+            if (route.function) {
+              throw NativeFailure("USB endpoint is ambiguous; supply winUsbInterface",
+                                  "Connection::ResolveControl");
+            }
             route = {function, handle, intf.number, 0};
           }
         }
       }
     }
     if (selected) route = {selected, selected->primary.get(), -1, 0};
-    return {route.function ? Status::ok : Status::preclaim};
+    return route.function ? Status::ok : Status::preclaim;
   }
 
   static bool HasPipe(const Interface& intf, UCHAR address) {
@@ -710,7 +758,10 @@ struct UsbSession::Connection {
     auto buffer = std::move(args.buffer);
     if (!buffer) buffer.reset(new uint8_t[args.length ? args.length : 1]);
     File event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    if (!event) return Error("Could not allocate a Windows USB completion event");
+    if (!event) {
+      throw NativeFailure("Could not allocate a Windows USB completion event",
+                          "CreateEventW/GetLastError", GetLastError());
+    }
 
     std::lock_guard lock(io_mutex);
     if (!IsActive()) return Reply{Status::invalid};
@@ -727,11 +778,14 @@ struct UsbSession::Connection {
     transfer.buffer = std::move(buffer);
     transfer.event = std::move(event);
     transfer.overlapped.hEvent = transfer.event.get();
-    transfer.wait.reset(CreateThreadpoolWait(OnTransfer, &transfer, nullptr));
-    if (!transfer.wait) {
+    const auto wait = CreateThreadpoolWait(OnTransfer, &transfer, nullptr);
+    if (!wait) {
+      const auto error = GetLastError();
       active.erase(position);
-      return Error("Could not allocate a Windows USB completion wait");
+      throw NativeFailure("Could not allocate a Windows USB completion wait",
+                          "CreateThreadpoolWait/GetLastError", error);
     }
+    transfer.wait.reset(wait);
 
     transfer.start = transfer.timeout ? ActiveTime() : 0;
     BOOL success;
@@ -841,11 +895,18 @@ struct UsbSession::Connection {
     }
     if (!timeout) return Reply{Status::timeout};
     if (timeout > 0 && !wait_timer) {
-      wait_timer.reset(CreateThreadpoolTimer(OnWaitDeadline, this, nullptr));
-      if (!wait_timer) return Error("Could not allocate a Windows USB request timer");
+      const auto timer = CreateThreadpoolTimer(OnWaitDeadline, this, nullptr);
+      if (!timer) {
+        throw NativeFailure("Could not allocate a Windows USB request timer",
+                            "CreateThreadpoolTimer/GetLastError", GetLastError());
+      }
+      wait_timer.reset(timer);
     }
     waiters.push_back({request, timeout, timeout > 0 ? ActiveTime() : 0});
     DispatchWaiters();
+#ifdef USB_HOST_PROXY_FFI_TEST
+    usb_fixture::RecordWaitRegistration();
+#endif
     return std::nullopt;
   }
 
@@ -1011,26 +1072,33 @@ struct UsbSession::AsyncCall {
 };
 
 UsbSession::UsbSession(std::shared_ptr<UsbSession> previous)
-    : previous_(std::move(previous)),
-      notification_work_(CreateThreadpoolWork(RunNotifications, this, nullptr)),
-      stop_work_(CreateThreadpoolWork(RunStop, this, nullptr)) {
-  if (!notification_work_ || !stop_work_) {
-    throw std::runtime_error("Could not allocate Windows USB thread pool work");
-  }
+    : previous_(std::move(previous)) {
+  const auto create_work = [this](PTP_WORK_CALLBACK callback) {
+    const auto work = CreateThreadpoolWork(callback, this, nullptr);
+    if (!work) {
+      const auto code = GetLastError();
+      constexpr auto message = "Could not allocate Windows USB thread pool work";
+      if (!code) throw std::runtime_error(message);
+      throw std::system_error(static_cast<int>(code), std::system_category(), message);
+    }
+    return work;
+  };
+  notification_work_.reset(create_work(RunNotifications));
+  stop_work_.reset(create_work(RunStop));
 }
 
 UsbSession::~UsbSession() { Stop(); }
 
-Status UsbSession::Bind(int64_t request, int64_t port) {
+Status UsbSession::Bind(int64_t request, int64_t port, DWORD* win32_error) {
   std::lock_guard lock(mutex_);
   if (stopped_ || port_ || !port) return Status::invalid;
-  const auto status = QueueLocked(request, Operation::bind, 0, 0, 0, 0);
+  const auto status = QueueLocked(request, Operation::bind, 0, 0, 0, 0, win32_error);
   if (status == Status::ok) port_ = port;
   return status;
 }
 
 Status UsbSession::Submit(int64_t request, Operation op, int64_t subject,
-                          int64_t related, int32_t a, int32_t b) {
+                          int64_t related, int32_t a, int32_t b, DWORD* win32_error) {
   switch (op) {
     case Operation::list:
     case Operation::claim:
@@ -1048,7 +1116,7 @@ Status UsbSession::Submit(int64_t request, Operation op, int64_t subject,
 
   std::lock_guard lock(mutex_);
   if (stopped_ || !bound_) return Status::invalid;
-  const auto status = QueueLocked(request, op, subject, related, a, b);
+  const auto status = QueueLocked(request, op, subject, related, a, b, win32_error);
   if (status == Status::ok && op == Operation::close) {
     const auto entry = connections_.find(subject);
     if (entry != connections_.end()) entry->second->MarkClosing();
@@ -1057,21 +1125,23 @@ Status UsbSession::Submit(int64_t request, Operation op, int64_t subject,
 }
 
 Status UsbSession::SubmitIo(int64_t request, Operation op, int64_t connection,
-                            IoArguments arguments) {
+                            IoArguments arguments, DWORD* win32_error) {
   if (op < Operation::transfer || op > Operation::set_power_policy) {
     return Status::native_error;
   }
   std::lock_guard lock(mutex_);
   if (stopped_ || !bound_) return Status::invalid;
-  return QueueLocked(request, op, connection, 0, 0, 0, std::move(arguments));
+  return QueueLocked(request, op, connection, 0, 0, 0, win32_error, std::move(arguments));
 }
 
 Status UsbSession::QueueLocked(int64_t request, Operation op, int64_t subject,
                                int64_t related, int32_t a, int32_t b,
+                               DWORD* win32_error,
                                std::optional<IoArguments> io) {
   auto* call = new AsyncCall{shared_from_this(), request, op, subject, related,
                             a, b, std::move(io)};
   if (!TrySubmitThreadpoolCallback(RunCall, call, nullptr)) {
+    if (win32_error) *win32_error = GetLastError();
     delete call;
     return Status::native_error;
   }
@@ -1110,13 +1180,9 @@ void CALLBACK UsbSession::RunCall(PTP_CALLBACK_INSTANCE instance,
                          call->a, call->b, 0, 0);
     }
   } catch (const std::exception& error) {
-    reply = {Status::native_error};
-    try {
-      reply = Error(error.what());
-    } catch (...) {
-    }
+    reply = ExceptionReply(error, "UsbSession::RunCall");
   } catch (...) {
-    reply = {Status::native_error};
+    reply = {Status::native_error, 0, {}, "UsbSession::RunCall"};
   }
   const bool posted = session.Complete(*call, reply);
   if (call->op == Operation::bind && (!posted || reply.status != Status::ok)) {
@@ -1153,14 +1219,18 @@ Reply UsbSession::Start() {
   filter.cbSize = sizeof(filter);
   filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
   filter.u.DeviceInterface.ClassGuid = kUsbDevice;
-  if (CM_Register_Notification(&filter, this, Notification,
-                               &device_notification_) != CR_SUCCESS) {
-    return Error("Could not register Windows USB device notifications");
+  if (const auto code = CM_Register_Notification(&filter, this, Notification,
+                                                 &device_notification_);
+      code != CR_SUCCESS) {
+    throw NativeFailure("Could not register Windows USB device notifications",
+                        "CM_Register_Notification/CONFIGRET", code);
   }
   filter.u.DeviceInterface.ClassGuid = kUsbHub;
-  if (CM_Register_Notification(&filter, this, Notification,
-                               &hub_notification_) != CR_SUCCESS) {
-    return Error("Could not register Windows USB hub notifications");
+  if (const auto code = CM_Register_Notification(&filter, this, Notification,
+                                                 &hub_notification_);
+      code != CR_SUCCESS) {
+    throw NativeFailure("Could not register Windows USB hub notifications",
+                        "CM_Register_Notification/CONFIGRET", code);
   }
 
   std::lock_guard topology(topology_mutex_);
@@ -1216,18 +1286,7 @@ void UsbSession::Stop() {
   if (hub_notification_) {
     CM_Unregister_Notification(std::exchange(hub_notification_, nullptr));
   }
-  for (;;) {
-    int64_t id;
-    std::shared_ptr<Connection> connection;
-    {
-      std::lock_guard lock(mutex_);
-      const auto entry = connections_.begin();
-      if (entry == connections_.end()) break;
-      id = entry->first;
-      connection = entry->second;
-    }
-    Close(id, connection);
-  }
+  FinishClosingConnections(nullptr);
   if (notification_work_) {
     WaitForThreadpoolWorkCallbacks(notification_work_.get(), TRUE);
     notification_work_.reset();
@@ -1366,22 +1425,7 @@ void UsbSession::Retire(const std::wstring& path) {
     devices_.erase(entry);
   }
   BeginClosingConnections(device.get());
-  for (;;) {
-    int64_t id;
-    std::shared_ptr<Connection> connection;
-    {
-      std::lock_guard lock(mutex_);
-      const auto entry = std::find_if(connections_.begin(), connections_.end(),
-          [&device](const auto& item) { return item.second->device == device; });
-      if (entry == connections_.end()) {
-        Emit(static_cast<int>(Message::detached), *device);
-        return;
-      }
-      id = entry->first;
-      connection = entry->second;
-    }
-    Close(id, connection);
-  }
+  FinishClosingConnections(device.get());
 }
 
 void UsbSession::Emit(int kind, const DeviceState& device) {
@@ -1414,6 +1458,28 @@ void UsbSession::BeginClosingConnections(const DeviceState* device) {
     if (!connection) return;
     connection->BeginClose();
     cursor = next;
+  }
+}
+
+void UsbSession::FinishClosingConnections(const DeviceState* device) {
+  for (;;) {
+    int64_t id;
+    std::shared_ptr<Connection> connection;
+    {
+      std::lock_guard lock(mutex_);
+      const auto entry = device
+          ? std::find_if(connections_.begin(), connections_.end(),
+                [device](const auto& item) { return item.second->device.get() == device; })
+          : connections_.begin();
+      if (entry == connections_.end()) {
+        // Publish detach under the same lock as the final registry check.
+        if (device) Emit(static_cast<int>(Message::detached), *device);
+        return;
+      }
+      id = entry->first;
+      connection = entry->second;
+    }
+    Close(id, connection);
   }
 }
 
@@ -1519,7 +1585,9 @@ Reply UsbSession::Call(Operation op, int64_t subject, int64_t related,
   if (op == Operation::device_serial) device->LoadDescriptors();
   const auto descriptors = device->Descriptors();
   if (!device->valid) return {Status::invalid};
-  if (!descriptors) return Error("USB device descriptor unavailable");
+  if (!descriptors) {
+    throw NativeFailure("USB device descriptor unavailable", "UsbSession::Call");
+  }
   switch (op) {
     case Operation::device_serial:
       return Text(descriptors->serial);
@@ -1533,7 +1601,7 @@ Reply UsbSession::Call(Operation op, int64_t subject, int64_t related,
     case Operation::interface_position:
       return ReadDescriptor(*descriptors, op, a, b, c, d);
     default:
-      return Error("Unknown USB Windows operation");
+      throw NativeFailure("Unknown USB Windows operation", "UsbSession::Call");
   }
 }
 

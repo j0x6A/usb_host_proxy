@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
+import 'package:jni/jni.dart';
 import 'package:usb_host_proxy/usb_host_proxy.dart';
 
 /// Explicit console category; USB events are independent of operation outcomes.
@@ -216,8 +217,16 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
       return false;
     } on StateError {
       return true;
+    } on JThrowable catch (error) {
+      if (!_isJavaStateError(error)) rethrow;
+      error.release();
+      return true;
     }
   }
+
+  bool _isJavaStateError(Object error) =>
+      error is JThrowable &&
+      JClass.forName('java.lang.IllegalStateException').use(error.isInstanceOf);
 
   /// Latest scan wins; failure keeps the previous list visible with an error.
   /// Continuous presence keeps the original selected reference and connection.
@@ -238,8 +247,13 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
         _log('Selected device is no longer present', _LogLevel.info);
         _select(null);
       }
-      if (!_windows && _device != null && _idle) {
-        unawaited(_checkPermission(_device!, _selectionVersion));
+      final device = _device;
+      if (device == null) return;
+      if (_windows) {
+        // Discovery can recover missing descriptors for the retained device.
+        if (_interfaces.isEmpty) _loadInterfaces(device);
+      } else if (_idle) {
+        unawaited(_checkPermission(device, _selectionVersion));
       }
     } catch (error) {
       if (_alive && scan == _scanVersion) {
@@ -276,10 +290,15 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
     if (previous != null) unawaited(_closeOwned(previous, 'Selection cleanup'));
     final device = _device;
     if (device == null) return;
+    _loadInterfaces(device);
+    if (!_windows) unawaited(_checkPermission(device, version));
+  }
+
+  void _loadInterfaces(UsbDevice device) {
     try {
+      final count = device.getInterfaceCount();
       final interfaces = [
-        for (var i = 0; i < device.getInterfaceCount(); i++)
-          device.getInterface(i),
+        for (var i = 0; i < count; i++) device.getInterface(i),
       ];
       setState(() {
         _interfaces = interfaces;
@@ -287,7 +306,6 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
     } catch (error) {
       _log('Interface enumeration failed: $error', _LogLevel.error);
     }
-    if (!_windows) unawaited(_checkPermission(device, version));
   }
 
   /// Non-dialog check guarded against both selection changes and newer checks.
@@ -305,7 +323,7 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
         _log('hasPermission failed: $error', _LogLevel.error);
         // Java has rejected this view's lifecycle. A same-name replacement in
         // the latest scan does not make the retained selection usable again.
-        if (error is StateError) _select(null);
+        if (error is StateError || _isJavaStateError(error)) _select(null);
       }
     } finally {
       if (_current(selection) && check == _permissionVersion) {
@@ -600,58 +618,86 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
 
   /// Displays all configurations without claiming or selecting any of them.
   Widget _descriptorDetails(UsbDevice device) {
-    try {
-      final lines = <Widget>[
-        Text('Device: ${device.getDeviceName()}'),
-        Text(
-          'VID ${_hex(device.getVendorId())} / PID ${_hex(device.getProductId())}',
-        ),
-        Text('Product: ${device.getProductName() ?? '(unknown)'}'),
-        Text('Manufacturer: ${device.getManufacturerName() ?? '(unknown)'}'),
-        Text('Version: ${device.getVersion()} / ID: ${device.getDeviceId()}'),
-        Text(
-          'Class ${device.getDeviceClass()}, subclass ${device.getDeviceSubclass()}, '
+    final lines = <Widget>[];
+
+    T? read<T>(String label, T Function() getter) {
+      try {
+        return getter();
+      } catch (error) {
+        lines.add(Text('$label: Descriptor error: $error'));
+        return null;
+      }
+    }
+
+    void addLine(String label, String Function() describe) {
+      final text = read(label, describe);
+      if (text != null) lines.add(Text(text));
+    }
+
+    addLine('Device', () => 'Device: ${device.getDeviceName()}');
+    addLine(
+      'VID / PID',
+      () => 'VID ${_hex(device.getVendorId())} / PID ${_hex(device.getProductId())}',
+    );
+    addLine(
+      'Product',
+      () => 'Product: ${device.getProductName() ?? '(unknown)'}',
+    );
+    addLine(
+      'Manufacturer',
+      () => 'Manufacturer: ${device.getManufacturerName() ?? '(unknown)'}',
+    );
+    addLine(
+      'Version / ID',
+      () => 'Version: ${device.getVersion()} / ID: ${device.getDeviceId()}',
+    );
+    addLine(
+      'Device class',
+      () => 'Class ${device.getDeviceClass()}, subclass ${device.getDeviceSubclass()}, '
           'protocol ${device.getDeviceProtocol()}',
-        ),
-      ];
-      for (var c = 0; c < device.getConfigurationCount(); c++) {
-        final config = device.getConfiguration(c);
-        lines.add(
-          Text(
-            'Configuration $c: value ${config.getId()}, '
+    );
+
+    final configurationCount =
+        read('Configuration count', device.getConfigurationCount) ?? 0;
+    for (var c = 0; c < configurationCount; c++) {
+      final configurationLabel = 'Configuration $c';
+      final config = read(configurationLabel, () => device.getConfiguration(c));
+      if (config == null) continue;
+      addLine(
+        configurationLabel,
+        () => '$configurationLabel: value ${config.getId()}, '
             '${config.getName() ?? '(unnamed)'}, ${config.getMaxPower()} mA, '
             'self-powered=${config.isSelfPowered()}, wakeup=${config.isRemoteWakeup()}',
-          ),
-        );
-        for (var i = 0; i < config.getInterfaceCount(); i++) {
-          final intf = config.getInterface(i);
-          lines.add(
-            Text(
-              '  Interface ${intf.getId()}, alt ${intf.getAlternateSetting()}: '
+      );
+      final interfaceCount =
+          read('  Interface count', config.getInterfaceCount) ?? 0;
+      for (var i = 0; i < interfaceCount; i++) {
+        final interfaceLabel = '  Interface descriptor $i';
+        final intf = read(interfaceLabel, () => config.getInterface(i));
+        if (intf == null) continue;
+        addLine(
+          interfaceLabel,
+          () => '  Interface ${intf.getId()}, alt ${intf.getAlternateSetting()}: '
               '${intf.getName() ?? '(unnamed)'}, class ${intf.getInterfaceClass()}, '
               'subclass ${intf.getInterfaceSubclass()}, protocol ${intf.getInterfaceProtocol()}',
-            ),
-          );
-          for (var e = 0; e < intf.getEndpointCount(); e++) {
+        );
+        final endpointCount =
+            read('    Endpoint count', intf.getEndpointCount) ?? 0;
+        for (var e = 0; e < endpointCount; e++) {
+          addLine('    Endpoint descriptor $e', () {
             final endpoint = intf.getEndpoint(e);
-            lines.add(
-              Text(
-                '    Endpoint ${_hex(endpoint.getAddress())}: '
+            return '    Endpoint ${_hex(endpoint.getAddress())}: '
                 'direction=${endpoint.getDirection()}, type=${endpoint.getType()}, '
                 'attributes=${endpoint.getAttributes()}, packet=${endpoint.getMaxPacketSize()}, '
-                'interval=${endpoint.getInterval()}',
-              ),
-            );
-          }
+                'interval=${endpoint.getInterval()}';
+          });
         }
       }
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: lines,
-      );
-    } catch (error) {
-      return Text('Descriptor error: $error');
     }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: lines,
+    );
   }
 
   /// Selects original descriptors without performing or tracking interface claims.

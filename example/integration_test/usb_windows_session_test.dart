@@ -1,10 +1,15 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:usb_host_proxy/usb_host_proxy.dart';
+
+import 'windows_usb_fixture.dart';
+
+const _deadline = Duration(seconds: 5);
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
@@ -13,7 +18,28 @@ void main() {
     _,
   ) async {
     final manager = UsbManager();
-    await manager.getDeviceList();
+    final devices = await manager.getDeviceList();
+    UsbDeviceConnection? connection;
+    Future<void>? pendingCheck;
+    UsbRequest? request;
+    final target = Uint8List.fromList([1, 2, 3]);
+    if (windowsFixtureEnabled) {
+      final controls = WindowsUsbFixture()..usePipe();
+      final device = devices[windowsFixtureDeviceName]!;
+      final opened = (await manager.openDevice(device))!;
+      connection = opened;
+      addTearDown(() => opened.close().timeout(_deadline));
+      final intf = device.getInterface(0);
+      expect(await opened.claimInterface(intf).timeout(_deadline), isTrue);
+      request = UsbRequest();
+      expect(await request.initialize(opened, intf.getEndpoint(0)), isTrue);
+      controls.setReadMode(WindowsReadMode.pending);
+      expect(await request.queue(target).timeout(_deadline), isTrue);
+      await expectLater(request.close(), throwsStateError);
+      final registrations = controls.waitRegistrations;
+      pendingCheck = expectLater(opened.requestWait(), throwsStateError);
+      await controls.waitForRegistrations(registrations + 1, _deadline);
+    }
 
     final attachedDone = Completer<void>();
     final detachedDone = Completer<void>();
@@ -32,8 +58,19 @@ void main() {
     const channel = MethodChannel('usb_host_proxy/windows');
     expect(await channel.invokeMethod<int>('getSession'), isNotNull);
 
-    await detachedDone.future.timeout(const Duration(seconds: 5));
+    await detachedDone.future.timeout(_deadline);
     attached.resume();
-    await attachedDone.future.timeout(const Duration(seconds: 5));
+    await attachedDone.future.timeout(_deadline);
+    if (connection != null) {
+      await pendingCheck!.timeout(
+        _deadline,
+        onTimeout: () => fail('The pending wait survived session replacement'),
+      );
+      await request!.close();
+      expect(target, [1, 2, 3]);
+      await expectLater(connection.getRawDescriptors(), throwsStateError);
+      await connection.close();
+      await connection.close();
+    }
   }, skip: !Platform.isWindows);
 }
