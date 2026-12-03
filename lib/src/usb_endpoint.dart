@@ -1,10 +1,11 @@
+import 'usb_exception.dart';
+
 /// USB endpoint descriptor.
 ///
 /// Describes an endpoint; it does not own an open connection or submit transfers.
 /// Android reads values from the framework descriptor through JNI. Windows reads
 /// the cached descriptor snapshot for the current attachment. Observed removal or
-/// session termination invalidates the view. Further reads throw Java's
-/// `IllegalStateException` as `JThrowable` on Android and [StateError] on Windows.
+/// session termination invalidates the view. Further reads report [UsbErrorType.state].
 abstract class UsbEndpoint {
   /// Returns bEndpointAddress, including its direction bit.
   int getAddress();

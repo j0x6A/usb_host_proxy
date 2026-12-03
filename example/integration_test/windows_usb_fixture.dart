@@ -10,7 +10,7 @@ bool get windowsFixtureEnabled =>
     Platform.isWindows &&
     Platform.environment['USB_HOST_PROXY_FFI_TEST'] == 'true';
 
-enum WindowsReadMode { inlineResult, pending, refused }
+enum WindowsReadMode { inlineResult, pending, refused, failedCompletion }
 enum WindowsPipeOperation { reset, abort, flush }
 
 /// Controls compiled only into the integration fixture DLL.

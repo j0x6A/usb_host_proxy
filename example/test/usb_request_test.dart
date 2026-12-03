@@ -26,9 +26,9 @@ void main() {
     expect(request.transferredLength, isNull);
     await expectLater(
       request.initialize(_NoConnection(), _NoEndpoint()),
-      throwsArgumentError,
+      _throwsUsb(UsbErrorType.argument),
     );
-    await expectLater(request.queue(buffer), throwsStateError);
+    await expectLater(request.queue(buffer), _throwsUsb(UsbErrorType.state));
     expect(buffer, [1, 2]);
     expect(await request.cancel(), isFalse);
     await request.close();
@@ -43,14 +43,14 @@ void main() {
       final buffer = Uint8List.fromList([9, 128, 255, 8]);
       await expectLater(
         request.initialize(_NoConnection(), _NoEndpoint()),
-        throwsUnsupportedError,
+        _throwsUsb(UsbErrorType.unsupported),
       );
       await expectLater(
         request.queue(buffer, offset: 1, length: 2),
-        throwsUnsupportedError,
+        _throwsUsb(UsbErrorType.unsupported),
       );
       expect(buffer, [9, 128, 255, 8]);
-      await expectLater(request.cancel(), throwsUnsupportedError);
+      await expectLater(request.cancel(), _throwsUsb(UsbErrorType.unsupported));
       await request.close();
       await request.close();
       expect(request.getEndpoint(), isNull);
@@ -65,15 +65,15 @@ void main() {
       final request = UsbRequest();
       await expectLater(
         request.queue(null, offset: -1, length: 2),
-        throwsUnsupportedError,
+        _throwsUsb(UsbErrorType.unsupported),
       );
       await expectLater(
         request.queue(Uint8List(0).asUnmodifiableView()),
-        throwsUnsupportedError,
+        _throwsUsb(UsbErrorType.unsupported),
       );
       await expectLater(
         request.queue(Uint8List.fromList([1]).asUnmodifiableView()),
-        throwsUnsupportedError,
+        _throwsUsb(UsbErrorType.unsupported),
       );
     },
     skip: !noBackend,
@@ -87,6 +87,9 @@ class _NoConnection implements UsbDeviceConnection {
     'Unexpected connection access: ${invocation.memberName}',
   );
 }
+
+Matcher _throwsUsb(UsbErrorType type) =>
+    throwsA(isA<UsbException>().having((error) => error.type, 'type', type));
 
 class _NoEndpoint implements UsbEndpoint {
   @override

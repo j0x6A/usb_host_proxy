@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
-import 'package:jni/jni.dart';
 import 'package:usb_host_proxy/usb_host_proxy.dart';
 
 /// Explicit console category; USB events are independent of operation outcomes.
@@ -215,18 +214,11 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
     try {
       device.getDeviceId();
       return false;
-    } on StateError {
-      return true;
-    } on JThrowable catch (error) {
-      if (!_isJavaStateError(error)) rethrow;
-      error.release();
+    } on UsbException catch (error) {
+      if (error.type != UsbErrorType.state) rethrow;
       return true;
     }
   }
-
-  bool _isJavaStateError(Object error) =>
-      error is JThrowable &&
-      JClass.forName('java.lang.IllegalStateException').use(error.isInstanceOf);
 
   /// Latest scan wins; failure keeps the previous list visible with an error.
   /// Continuous presence keeps the original selected reference and connection.
@@ -323,7 +315,9 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
         _log('hasPermission failed: $error', _LogLevel.error);
         // Java has rejected this view's lifecycle. A same-name replacement in
         // the latest scan does not make the retained selection usable again.
-        if (error is StateError || _isJavaStateError(error)) _select(null);
+        if (error is UsbException && error.type == UsbErrorType.state) {
+          _select(null);
+        }
       }
     } finally {
       if (_current(selection) && check == _permissionVersion) {
@@ -402,22 +396,12 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
     final device = _device;
     if (device == null || !_canOpen) return;
     setState(() => _connectionState = 'Opening…');
-    UsbDeviceConnection? opened;
+    final UsbDeviceConnection opened;
     try {
       opened = await widget.manager.openDevice(device);
     } catch (_) {
       if (_current(version)) setState(() => _connectionState = 'Closed');
       rethrow;
-    }
-    if (opened == null) {
-      if (_current(version)) {
-        setState(() => _connectionState = 'Closed');
-        _log(
-          'Open returned null; no connection was created',
-          _LogLevel.warning,
-        );
-      }
-      return;
     }
     if (!_current(version)) {
       await _closeOwned(opened, 'Late Open cleanup');
@@ -495,7 +479,7 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
       'serial=${serialResult ?? 'unavailable'}',
       serialError != null
           ? _LogLevel.error
-          : (fd == null || fd >= 0) && raw != null
+          : raw != null
           ? _LogLevel.success
           : _LogLevel.warning,
     );
@@ -509,16 +493,15 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
         if (connection == null || index == null) return;
         final intf = _interfaces[index];
         final id = intf.getId();
-        final success = claim
-            ? await connection.claimInterface(
-                intf,
-                force: !_windows && _forceClaim,
-              )
-            : await connection.releaseInterface(intf);
+        if (claim) {
+          await connection.claimInterface(intf, force: !_windows && _forceClaim);
+        } else {
+          await connection.releaseInterface(intf);
+        }
         if (!_current(version) || !identical(connection, _connection)) return;
         _log(
-          '${claim ? 'Claim' : 'Release'} interface $id: $success',
-          success ? _LogLevel.success : _LogLevel.warning,
+          '${claim ? 'Claimed' : 'Released'} interface $id',
+          _LogLevel.success,
         );
       });
 
@@ -529,12 +512,9 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
     final intf = _interfaces[index];
     final id = intf.getId();
     final alternate = intf.getAlternateSetting();
-    final success = await connection.setInterface(intf);
+    await connection.setInterface(intf);
     if (!_current(version) || !identical(connection, _connection)) return;
-    _log(
-      'Set Interface $id alt $alternate: $success',
-      success ? _LogLevel.success : _LogLevel.warning,
-    );
+    _log('Selected interface $id alt $alternate', _LogLevel.success);
   });
 
   /// Settles subscription cleanup errors without an unhandled dispose-time future.

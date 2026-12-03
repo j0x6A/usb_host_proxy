@@ -41,14 +41,14 @@ void main() {
     expect(payload.getDeviceName(), name);
     expect(payload, original);
     expect(payload.hashCode, hash);
-    await expectJavaError(Future.sync(payload.getDeviceId), illegalState);
+    await expectAndroidError(Future.sync(payload.getDeviceId), illegalState);
 
     fixture.action('prepare');
     final replacement = (await manager.getDeviceList())[name]!;
-    final connection = (await manager.openDevice(replacement))!;
+    final connection = await manager.openDevice(replacement);
     addTearDown(() => connection.close().timeout(deadline));
     final endpoint = replacement.getInterface(0).getEndpoint(0);
-    final pending = expectJavaError(
+    final pending = expectAndroidError(
       connection.bulkTransfer(endpoint, null).timeout(deadline),
       illegalState,
     );
@@ -66,7 +66,7 @@ void main() {
         isFalse,
         reason: 'Unexpected second detach event',
       );
-      await expectLater(manager.getDeviceList(), throwsStateError);
+      await expectLater(manager.getDeviceList(), throwsA(isA<UsbException>().having((error) => error.type, 'type', UsbErrorType.state)));
     } finally {
       fixture.action('resumeTransfer');
     }

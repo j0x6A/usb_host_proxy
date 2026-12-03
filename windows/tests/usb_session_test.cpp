@@ -74,6 +74,7 @@ struct PostedReply {
   std::vector<uint8_t> data;
   std::string source;
   size_t sequence = 0;
+  std::optional<DWORD> win32_error;
 };
 struct DeviceEvent {
   int64_t kind, id;
@@ -98,7 +99,7 @@ bool CaptureReply(Dart_Port_DL, Dart_CObject* message) {
     return true;
   }
   if (kind != 0) return true;
-  Check(message->value.as_array.length == 7, "Wrong native reply envelope");
+  Check(message->value.as_array.length == 9, "Wrong native reply envelope");
   PostedReply reply{fields[1]->value.as_int64,
                     static_cast<Status>(fields[2]->value.as_int64),
                     fields[3]->value.as_int64, fields[5]->value.as_int64, {}, {}};
@@ -107,6 +108,9 @@ bool CaptureReply(Dart_Port_DL, Dart_CObject* message) {
     reply.data.assign(data.values, data.values + data.length);
   }
   if (fields[6]->type == Dart_CObject_kString) reply.source = fields[6]->value.as_string;
+  if (fields[7]->type == Dart_CObject_kInt64) {
+    reply.win32_error = static_cast<DWORD>(fields[7]->value.as_int64);
+  }
   std::lock_guard lock(reply_mutex);
   reply.sequence = ++message_sequence;
   replies.push_back(std::move(reply));
@@ -322,6 +326,8 @@ void WinUsbDescriptorsAndPowerPolicies() {
         "Power policy operations did not preserve the native byte values on the primary handle");
   const auto rejected = set_policy(1, SUSPEND_DELAY, {});
   Check(rejected.status == Status::ok && rejected.value == 0 &&
+        rejected.win32_error == ERROR_INVALID_PARAMETER &&
+        rejected.source == "WinUsb_SetPowerPolicy/GetLastError" &&
         has_native_error(TakeReply(submit(Operation::get_power_policy, policy(1, 0x80000081))),
                          ERROR_INVALID_PARAMETER, "WinUsb_GetPowerPolicy/GetLastError"),
         "Power policy rejections did not preserve the setter result or getter error");
@@ -493,7 +499,9 @@ void TransferRoutingAndDrain() {
   const auto refused_queue = TakeReply(submit(Operation::queue, pipe(0)));
   Check(refused_transfer.status == Status::ok && refused_transfer.value == -1 &&
         refused_transfer.data.empty() && refused_queue.status == Status::ok &&
-        refused_queue.value == 0 && wait(0).status == Status::timeout,
+        refused_transfer.win32_error == ERROR_GEN_FAILURE &&
+        refused_queue.value == 0 && refused_queue.win32_error == ERROR_GEN_FAILURE &&
+        wait(0).status == Status::timeout,
         "A native refusal was translated into an error or left a queued completion");
 
   read_mode = ReadMode::pending;

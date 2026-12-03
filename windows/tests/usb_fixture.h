@@ -55,7 +55,7 @@ class FixturePipe {
 
 extern std::atomic<int> alternate_reads;
 extern std::atomic<DWORD> alternate_error;
-enum class ReadMode { inline_result, pending, refused };
+enum class ReadMode { inline_result, pending, refused, failed_completion };
 extern std::atomic<ReadMode> read_mode;
 extern std::atomic<UCHAR> last_pipe;
 extern std::atomic<int> last_control_handle;

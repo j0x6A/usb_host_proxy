@@ -55,6 +55,9 @@ through WinUSB. The backend opens each function exclusively. Within a
 connection, claims for interfaces that belong to one function share its file
 and primary WinUSB handles. `releaseInterface()` releases the claim and its
 associated handle, when applicable. The last release closes the function.
+Releasing an absent claim reports `UsbErrorType.state` in Dart.
+When a claim fails after a Win32 probe failed, the diagnostic code and source
+identify the last failed probe.
 `close()` releases the connection's resources and can be called repeatedly.
 [WinUSB interface handles](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getassociatedinterface)
 
@@ -71,14 +74,14 @@ closes. Physical unplug is handled by the native removal notification.
 
 To select an alternate setting, first successfully claim the interface number,
 then pass the descriptor for the desired alternate to `setInterface()`. A
-missing claim throws `StateError`.
+missing claim reports `UsbErrorType.state`.
 On a claimed interface, `getCurrentAlternateSetting()` returns the live
 WinUSB value regardless of the alternate represented by the argument.
 [WinUSB alternate setting API](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_setcurrentalternatesetting)
 
 `hasPermission()`, `requestPermission()`, `requestPermissionWithPendingIntent()`,
-`claimInterface(force: true)`, `getFileDescriptor()` and `setConfiguration()` throw
-`UnsupportedError('Unsupported feature under Windows x64')`.
+`claimInterface(force: true)`, `getFileDescriptor()` and `setConfiguration()`
+report `UsbErrorType.unsupported`.
 
 ## WinUSB descriptors and power policies
 
@@ -94,14 +97,14 @@ For power policies and primary-handle descriptor reads, select the function
 with a claimed interface or with the primary interface kept open by an
 associated claim. `AUTO_SUSPEND` uses one byte. `SUSPEND_DELAY` uses an
 unsigned 32-bit little-endian millisecond value. The setter forwards the
-supplied bytes and returns whether WinUSB accepted them. Windows and driver
-configuration determine whether selective suspend is available.
+supplied bytes, completes with `void` on success and throws `UsbException` on
+failure. Windows and driver configuration determine whether selective suspend is available.
 [WinUSB power-policy get](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getpowerpolicy),
 [set](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_setpowerpolicy),
 [power management](https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/winusb-power-management)
 
-Native read failures throw `UsbException`. Its `source` identifies the public
-operation and the WinUSB call, and `value` holds the original Win32 code when
+Native failures throw `UsbException`. Its `source` identifies the public
+operation and the WinUSB call. The original Win32 code is preserved when
 available. For example, a failed descriptor read reports
 `UsbDeviceConnection.getDescriptor/Windows/WinUsb_GetDescriptor/GetLastError`.
 These synchronous WinUSB calls run on the Windows thread pool. Release, close
@@ -124,29 +127,37 @@ selected function. Pass a selector when more than one function is open and the
 packet does not identify a unique handle. WinUSB limits the data stage to
 4 KiB. [WinUSB control transfers](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_controltransfer)
 
-Direct transfers return an actual byte count or `-1` for native failure.
+Direct transfers return the actual byte count and report failures as `UsbException`.
 A positive `timeout` requests cancellation of that transfer if it is still
 pending after the deadline. Timing starts at native submission and includes
 time waiting inside WinUSB. The deadline uses Windows active time, which
 excludes sleep and hibernation. Zero uses the native pipe policy alone. A
 cancellation can race a successful completion, and the future resolves from
-the terminal native result.
+the terminal native result. Only a native code that denotes a timeout is typed
+as a transfer timeout.
 [Windows active time](https://learn.microsoft.com/en-us/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryunbiasedinterrupttimeprecise)
 
 Each `UsbRequest.queue()` reports native acceptance. A request may be bound
 before claiming its interface and reuses no native I/O state from a previous
-submission. `requestWait()` returns the original request, with the successful
-count or a null count for failed or canceled I/O. A zero wait polls and a
-positive wait starts its budget at native registration. `TimeoutException`
-only expires the wait. A null timeout waits indefinitely. A queued request
+submission. `requestWait()` returns the original request for successful, failed
+or canceled I/O. The `transferredLength` getter exposes the count or throws the
+stored transfer error. A zero wait polls and a positive wait starts its budget
+at native registration. A timeout reports `UsbErrorType.timeout` for the wait.
+A null timeout waits indefinitely. A queued request
 remains busy until Dart handles its completion or discards it during cleanup.
 
 Transfers share the Windows process thread pool. An outstanding operation has
 its own `OVERLAPPED`, completion event and native buffer. The system pool
 observes completion or a cancellation deadline without a sleeping worker for
-each transfer. OUT data is staged at submission. A successful IN completion
-copies only the returned prefix into the Dart slice at delivery. Wait requests
-match completions on their connection in native code.
+each transfer. OUT data is staged at submission. An IN completion copies the
+reported prefix into the Dart slice at delivery, including on failure if WinUSB
+supplies those bytes. A known count on failure becomes the exception's `value`
+and the native error code goes in `message`. Wait requests match completions
+on their connection in native code.
+
+`cancel()` returns false when no request can be canceled, including if
+`CancelIoEx` reports `ERROR_NOT_FOUND`. Other native cancellation errors report
+`UsbException`. [CancelIoEx](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelioex)
 
 ## Pipe operations
 
@@ -156,10 +167,14 @@ A descriptor supplies its full `bEndpointAddress`, including direction. WinUSB
 determines which policies apply to the selected pipe and how they behave.
 An already-open primary handle remains selectable for EP0 while an associated
 claim keeps its function open. The getter returns the bytes reported by WinUSB
-or null on native failure. The setter forwards the caller's bytes unchanged.
+and throws `UsbException` on failure. The setter forwards the caller's bytes unchanged.
 Reset clears a stall and resets the toggle, abort cancels pending I/O on the
 selected pipe, and flush discards WinUSB's cached data.
 [WinUSB pipe policies](https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/winusb-functions-for-pipe-policy-modification)
+
+Asynchronous FFI replies carry the native result and optional Win32 code and
+transfer count in separate fields. Dart translates failures and delivers any
+received data before exposing the exception.
 
 ## Attachment lifetime
 

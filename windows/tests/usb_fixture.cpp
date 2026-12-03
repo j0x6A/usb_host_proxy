@@ -159,6 +159,7 @@ struct PendingRead {
   LPOVERLAPPED overlapped;
   FakeHandle* handle;
   UCHAR pipe;
+  bool fail_on_completion;
 };
 std::mutex read_mutex;
 std::condition_variable reads_changed;
@@ -425,11 +426,11 @@ BOOL __stdcall WinUsb_ReadPipe(WINUSB_INTERFACE_HANDLE handle, UCHAR pipe, PUCHA
     SetLastError(ERROR_GEN_FAILURE);
     return FALSE;
   }
-  if (mode == ReadMode::pending) {
+  if (mode == ReadMode::pending || mode == ReadMode::failed_completion) {
     auto* intf = static_cast<FakeHandle*>(handle);
     {
       std::lock_guard lock(read_mutex);
-      reads.push_back({overlapped, intf, pipe});
+      reads.push_back({overlapped, intf, pipe, mode == ReadMode::failed_completion});
       const auto done = ReadFile(intf->file, buffer, length, nullptr, overlapped);
       Check(!done && GetLastError() == ERROR_IO_PENDING,
             "The native read should have started pending");
@@ -512,13 +513,17 @@ BOOL __stdcall WinUsb_GetOverlappedResult(WINUSB_INTERFACE_HANDLE handle,
           "I/O was not reaped once through the primary handle without blocking");
     success = GetOverlappedResult(primary->file, overlapped, count, FALSE);
     error = success ? ERROR_SUCCESS : GetLastError();
+    if (success && it->fail_on_completion) {
+      success = FALSE;
+      error = ERROR_SEM_TIMEOUT;
+    }
     if (error != ERROR_IO_INCOMPLETE) {
       reads.erase(it);
       reads_changed.notify_all();
     }
   }
-  Check(success || error == ERROR_OPERATION_ABORTED || error == ERROR_IO_INCOMPLETE,
-        "Pending Win32 I/O failed for a reason other than cancellation");
+  Check(success || error == ERROR_OPERATION_ABORTED || error == ERROR_IO_INCOMPLETE ||
+        error == ERROR_SEM_TIMEOUT, "Unexpected pending Win32 I/O error");
   SetLastError(error);
   return success;
 }
@@ -674,7 +679,7 @@ extern "C" __declspec(dllexport) void usb_host_proxy_test_use_pipe(bool enabled)
 }
 
 extern "C" __declspec(dllexport) void usb_host_proxy_test_read_mode(int mode) {
-  Check(mode >= 0 && mode <= static_cast<int>(ReadMode::refused), "Unknown FFI read mode");
+  Check(mode >= 0 && mode <= static_cast<int>(ReadMode::failed_completion), "Unknown FFI read mode");
   read_mode = static_cast<ReadMode>(mode);
 }
 

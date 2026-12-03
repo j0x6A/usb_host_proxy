@@ -141,7 +141,7 @@ deduplication/lifecycle handling. Neither selects a device or interface in the U
    interface and alternate setting to pass to an explicit action. Windows
    requires a successful claim before **Set Interface**. **Force claim** is an
    Android option and defaults OFF. The console displays the result of each
-   call, including repeated claims, releases and native exceptions.
+   call, including repeated claims, releases and `UsbException` diagnostics.
 6. **Close** closes the native connection. Buttons that require a device,
    interface, permission or idle screen are disabled until those conditions hold. The log
    retains operation results, events and failures until Clear or screen disposal.
@@ -317,8 +317,8 @@ does not request those automatically. See the [plugin README](../README.md) for 
 For device-removal cleanup, also verify with a small caller using the public API:
 
 1. Retain a device, configuration, interface and endpoint, then unplug or disable
-   the device's USB port. Their descriptor getters must throw a `JThrowable`
-   carrying Java's `IllegalStateException`.
+   the device's USB port. Their descriptor getters must throw a `UsbException`
+   with `type == UsbErrorType.state`.
 2. The removed device's name, equality and hash must remain usable. Its detach
    payload must allow reading the name without accessing any other descriptor.
 3. Repeat without subscribing to device streams. Enumeration must return an

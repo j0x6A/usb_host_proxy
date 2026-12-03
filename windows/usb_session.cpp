@@ -50,7 +50,9 @@ bool Post(int64_t port, Dart_CObject* (&values)[N]) {
 
 bool PostReply(int64_t port, int64_t id, Status code, int64_t number,
                 const uint8_t* bytes, size_t size, int64_t token = 0,
-                const char* error_source = nullptr) {
+                const char* error_source = nullptr,
+                std::optional<DWORD> win32_error = std::nullopt,
+                int64_t transferred = -1) {
   auto kind = DartInt(static_cast<int64_t>(Message::reply));
   auto request = DartInt(id);
   auto status = DartInt(static_cast<int32_t>(code));
@@ -70,16 +72,34 @@ bool PostReply(int64_t port, int64_t id, Status code, int64_t number,
     source.type = Dart_CObject_kString;
     source.value.as_string = const_cast<char*>(error_source);
   }
-  Dart_CObject* values[] = {&kind, &request, &status, &value, &data, &transfer, &source};
+  Dart_CObject native_error{};
+  native_error.type = Dart_CObject_kNull;
+  if (win32_error) native_error = DartInt(*win32_error);
+  Dart_CObject byte_count{};
+  byte_count.type = Dart_CObject_kNull;
+  if (transferred >= 0) byte_count = DartInt(transferred);
+  Dart_CObject* values[] = {&kind, &request, &status, &value, &data, &transfer,
+                           &source, &native_error, &byte_count};
   return Post(port, values);
 }
 
 bool PostReply(int64_t port, int64_t id, const Reply& reply) {
   return PostReply(port, id, reply.status, reply.value, reply.data.data(),
-                    reply.data.size(), 0, reply.error_source);
+                    reply.data.size(), 0, reply.error_source, reply.win32_error,
+                    reply.transferred);
 }
 
 Reply Number(int64_t value) { return {Status::ok, value, {}}; }
+Reply Win32Diagnostic(Reply reply, const char* source, DWORD code) {
+  reply.error_source = source;
+  reply.win32_error = code;
+  return reply;
+}
+Reply Win32Boolean(BOOL success, const char* source) {
+  if (success) return Number(true);
+  const auto code = GetLastError();
+  return Win32Diagnostic(Number(false), source, code);
+}
 Reply Text(const std::optional<std::string>& value) {
   if (!value) return {Status::absent};
   return {Status::ok, 0, {value->begin(), value->end()}};
@@ -167,10 +187,14 @@ const Interface& ActiveInterface(const Configuration& config, UCHAR number,
   return *first;
 }
 
-int InterfaceNumber(WINUSB_INTERFACE_HANDLE handle) {
+int InterfaceNumber(WINUSB_INTERFACE_HANDLE handle, Reply& failure) {
   USB_INTERFACE_DESCRIPTOR descriptor{};
-  return WinUsb_QueryInterfaceSettings(handle, 0, &descriptor)
-      ? descriptor.bInterfaceNumber : -1;
+  if (WinUsb_QueryInterfaceSettings(handle, 0, &descriptor)) {
+    return descriptor.bInterfaceNumber;
+  }
+  const auto code = GetLastError();
+  failure = Win32Diagnostic(Number(false), "WinUsb_QueryInterfaceSettings/GetLastError", code);
+  return -1;
 }
 
 // Associated handles are freed before the primary handle, then the file closes.
@@ -205,12 +229,14 @@ struct Function {
     return nullptr;
   }
 
-  bool Acquire(uint8_t number) {
+  bool Acquire(uint8_t number, Reply& failure) {
     if (Handle(number)) return true;
     for (auto& item : associated) {
       if (item.number != number) continue;
       WINUSB_INTERFACE_HANDLE handle = nullptr;
       if (!WinUsb_GetAssociatedInterface(primary.get(), item.index, &handle)) {
+        const auto code = GetLastError();
+        failure = Win32Diagnostic(Number(false), "WinUsb_GetAssociatedInterface/GetLastError", code);
         return false;
       }
       item.handle.reset(handle);
@@ -222,11 +248,16 @@ struct Function {
       const auto index = static_cast<UCHAR>(next_associated);
       WINUSB_INTERFACE_HANDLE handle = nullptr;
       if (!WinUsb_GetAssociatedInterface(primary.get(), index, &handle)) {
-        if (GetLastError() == ERROR_NO_MORE_ITEMS) next_associated = 255;
+        const auto code = GetLastError();
+        if (code == ERROR_NO_MORE_ITEMS) {
+          next_associated = 255;
+        } else {
+          failure = Win32Diagnostic(Number(false), "WinUsb_GetAssociatedInterface/GetLastError", code);
+        }
         break;
       }
       InterfaceHandle owned(handle);
-      const int member = InterfaceNumber(handle);
+      const int member = InterfaceNumber(handle, failure);
       if (member < 0) break;
       associated.push_back({static_cast<uint8_t>(member), index,
                             member == number ? std::move(owned) : nullptr});
@@ -245,19 +276,27 @@ struct Function {
 };
 
 std::optional<Function> OpenFunction(const WinUsbFunction& candidate,
-                                     uint8_t configuration) {
+                                     uint8_t configuration, Reply& failure) {
   for (const auto& path : candidate.paths) {
     const HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
         0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) continue;
+    if (handle == INVALID_HANDLE_VALUE) {
+      const auto code = GetLastError();
+      failure = Win32Diagnostic(Number(false), "CreateFileW/GetLastError", code);
+      continue;
+    }
     Function function;
     function.file.reset(handle);
     WINUSB_INTERFACE_HANDLE primary = nullptr;
-    if (!WinUsb_Initialize(handle, &primary)) continue;
+    if (!WinUsb_Initialize(handle, &primary)) {
+      const auto code = GetLastError();
+      failure = Win32Diagnostic(Number(false), "WinUsb_Initialize/GetLastError", code);
+      continue;
+    }
     function.primary.reset(primary);
     function.instance_id = candidate.instance_id;
     function.configuration = configuration;
-    function.primary_number = InterfaceNumber(primary);
+    function.primary_number = InterfaceNumber(primary, failure);
     if (function.primary_number < 0) continue;
     return function;
   }
@@ -277,14 +316,14 @@ Reply ReadDescriptor(const Device& device, Operation op, int32_t a, int32_t b,
       case 7: return Number(device.configurations.size());
       case 8: break;
       case 9: return Number(device.speed);
-      default: throw NativeFailure("Unknown device descriptor field", "ReadDescriptor");
+      default: throw std::logic_error("Unknown device descriptor field");
     }
   }
   if (op == Operation::device_string) {
     switch (a) {
       case 0: return Text(device.manufacturer);
       case 1: return Text(device.product);
-      default: throw NativeFailure("Unknown device string descriptor field", "ReadDescriptor");
+      default: throw std::logic_error("Unknown device string descriptor field");
     }
   }
   if (op == Operation::device_int || op == Operation::interface_position) {
@@ -315,7 +354,7 @@ Reply ReadDescriptor(const Device& device, Operation op, int32_t a, int32_t b,
       case 1: return Number(config.attributes);
       case 2: return Number(config.max_power_ma);
       case 3: return Number(config.interfaces.size());
-      default: throw NativeFailure("Unknown configuration descriptor field", "ReadDescriptor");
+      default: throw std::logic_error("Unknown configuration descriptor field");
     }
   }
   if (op == Operation::configuration_name) return Text(config.name);
@@ -329,7 +368,7 @@ Reply ReadDescriptor(const Device& device, Operation op, int32_t a, int32_t b,
       case 3: return Number(interface->subclass);
       case 4: return Number(interface->protocol);
       case 5: return Number(interface->endpoints.size());
-      default: throw NativeFailure("Unknown interface descriptor field", "ReadDescriptor");
+      default: throw std::logic_error("Unknown interface descriptor field");
     }
   }
   if (op == Operation::interface_name) return Text(interface->name);
@@ -340,7 +379,7 @@ Reply ReadDescriptor(const Device& device, Operation op, int32_t a, int32_t b,
     case 1: return Number(endpoint->attributes);
     case 2: return Number(endpoint->max_packet_size);
     case 3: return Number(endpoint->interval);
-    default: throw NativeFailure("Unknown endpoint descriptor field", "ReadDescriptor");
+    default: throw std::logic_error("Unknown endpoint descriptor field");
   }
 }
 
@@ -366,6 +405,8 @@ Reply ExceptionReply(const std::exception& error, const char* boundary) {
       reply.value = code.value();
       reply.error_source = code.category().name();
     }
+  } else if (dynamic_cast<const std::logic_error*>(&error)) {
+    reply.status = Status::internal_error;
   }
   try {
     const std::string_view message(error.what());
@@ -443,8 +484,8 @@ struct UsbSession::Connection {
     if (!function) return {Status::preclaim};
     const auto handle = function->Handle(number);
     if (op == Operation::set_alternate) {
-      return Number(WinUsb_SetCurrentAlternateSetting(
-          handle, interface->alternate_setting) != FALSE);
+      return Win32Boolean(WinUsb_SetCurrentAlternateSetting(handle, interface->alternate_setting),
+                          "WinUsb_SetCurrentAlternateSetting/GetLastError");
     }
     return Number(CurrentAlternate(handle));
   }
@@ -465,23 +506,27 @@ struct UsbSession::Connection {
     if (!IsActive()) return Reply{Status::invalid};
     switch (op) {
       case Operation::reset_pipe:
-        return Number(WinUsb_ResetPipe(route.handle, route.pipe) != FALSE);
+        return Win32Boolean(WinUsb_ResetPipe(route.handle, route.pipe),
+                            "WinUsb_ResetPipe/GetLastError");
       case Operation::abort_pipe:
-        return Number(WinUsb_AbortPipe(route.handle, route.pipe) != FALSE);
+        return Win32Boolean(WinUsb_AbortPipe(route.handle, route.pipe),
+                            "WinUsb_AbortPipe/GetLastError");
       case Operation::flush_pipe:
-        return Number(WinUsb_FlushPipe(route.handle, route.pipe) != FALSE);
+        return Win32Boolean(WinUsb_FlushPipe(route.handle, route.pipe),
+                            "WinUsb_FlushPipe/GetLastError");
       case Operation::set_pipe_policy: {
         uint8_t empty = 0;
-        return Number(WinUsb_SetPipePolicy(route.handle, route.pipe,
+        return Win32Boolean(WinUsb_SetPipePolicy(route.handle, route.pipe,
             static_cast<ULONG>(args.value), args.length,
-            args.buffer ? args.buffer.get() : &empty) != FALSE);
+            args.buffer ? args.buffer.get() : &empty), "WinUsb_SetPipePolicy/GetLastError");
       }
       case Operation::get_pipe_policy: {
         ULONG value = 0;
         ULONG size = sizeof(value);
         if (!WinUsb_GetPipePolicy(route.handle, route.pipe,
                                  static_cast<ULONG>(args.value), &size, &value)) {
-          return Reply{Status::absent};
+          const auto code = GetLastError();
+          return Win32Diagnostic(Reply{Status::absent}, "WinUsb_GetPipePolicy/GetLastError", code);
         }
         if (size > sizeof(value)) {
           throw NativeFailure("Invalid WinUSB pipe policy size", "WinUsb_GetPipePolicy/size");
@@ -524,11 +569,11 @@ struct UsbSession::Connection {
       case Operation::set_power_policy: {
         if (args.length && !args.buffer) return Reply{Status::argument};
         uint8_t empty = 0;
-        return Number(WinUsb_SetPowerPolicy(route.handle, static_cast<ULONG>(args.value),
-            args.length, args.buffer ? args.buffer.get() : &empty) != FALSE);
+        return Win32Boolean(WinUsb_SetPowerPolicy(route.handle, static_cast<ULONG>(args.value),
+            args.length, args.buffer ? args.buffer.get() : &empty), "WinUsb_SetPowerPolicy/GetLastError");
       }
       default:
-        throw NativeFailure("Unknown Windows USB I/O operation", "Connection::CallIo");
+        throw std::logic_error("Unknown Windows USB I/O operation");
     }
   }
 
@@ -587,19 +632,21 @@ struct UsbSession::Connection {
 
   struct Transfer;
   using Transfers = std::list<Transfer>;
+  static constexpr ULONG kUnknownCount = std::numeric_limits<ULONG>::max();
   struct Transfer {
     Connection* connection;
     Transfers::iterator position;
     Route route;
     int64_t request, timeout;
     uint64_t start = 0;
-    ULONG length, count = 0;
+    ULONG length, count = kUnknownCount;
     bool input, queued;
     std::unique_ptr<uint8_t[]> buffer;
     OVERLAPPED overlapped{};
     File event;
     std::unique_ptr<TP_WAIT, CloseWait> wait;
     int64_t result = -1;
+    std::optional<DWORD> error;
   };
 
   struct Waiter {
@@ -804,14 +851,22 @@ struct UsbSession::Connection {
           : WinUsb_WritePipe(route.handle, route.pipe, bytes, args.length,
                              &transfer.count, &transfer.overlapped);
     }
-    if (!success && GetLastError() != ERROR_IO_PENDING) {
-      const bool queued = transfer.queued;
+    const auto error = success ? ERROR_SUCCESS : GetLastError();
+    if (!success && error != ERROR_IO_PENDING) {
+      const char* source = control ? "WinUsb_ControlTransfer/GetLastError"
+          : input ? "WinUsb_ReadPipe/GetLastError" : "WinUsb_WritePipe/GetLastError";
+      auto reply = Win32Diagnostic(Number(transfer.queued ? 0 : -1), source, error);
+      reply.transferred = ReportedCount(transfer);
+      const auto buffer = std::move(transfer.buffer);
       active.erase(position);
-      return Number(queued ? 0 : -1);
+      if (input && reply.transferred > 0) {
+        reply.data.assign(buffer.get(), buffer.get() + reply.transferred);
+      }
+      return reply;
     }
     if (transfer.queued) Send(request, Status::ok, 1);
     if (success) {
-      Finish(position, true);
+      Finish(position, std::nullopt);
     } else {
       ArmTransfer(transfer);
     }
@@ -833,10 +888,11 @@ struct UsbSession::Connection {
     auto& connection = *transfer.connection;
     std::lock_guard lock(connection.io_mutex);
     // WinUSB documents the primary handle for reaping any I/O on its file.
-    DWORD count = 0;
+    DWORD count = kUnknownCount;
     const bool success = WinUsb_GetOverlappedResult(
         transfer.route.function->primary.get(), &transfer.overlapped, &count, FALSE) != FALSE;
-    if (!success && GetLastError() == ERROR_IO_INCOMPLETE) {
+    const auto error = success ? ERROR_SUCCESS : GetLastError();
+    if (!success && error == ERROR_IO_INCOMPLETE) {
       if (reason == WAIT_TIMEOUT && transfer.timeout &&
           !Remaining(transfer.timeout, transfer.start, ActiveTime())) {
         CancelTransfer(transfer);
@@ -846,19 +902,32 @@ struct UsbSession::Connection {
       return;
     }
     transfer.count = count;
-    connection.Finish(transfer.position, success);
+    connection.Finish(transfer.position, success ? std::nullopt : std::optional<DWORD>(error));
   }
 
-  void Finish(Transfers::iterator position, bool success) {
+  // A failure can leave the WinUSB output untouched. Zero is a reported count.
+  static int64_t ReportedCount(const Transfer& transfer) {
+    if (transfer.count == kUnknownCount || transfer.count > transfer.length) return -1;
+    return transfer.count;
+  }
+
+  void Finish(Transfers::iterator position, std::optional<DWORD> error) {
     auto& transfer = *position;
-    if (success && transfer.count <= transfer.length) transfer.result = transfer.count;
+    if (!error) {
+      if (transfer.count == kUnknownCount && transfer.length < kUnknownCount) {
+        transfer.count = 0;
+      }
+      if (transfer.count <= transfer.length) transfer.result = transfer.count;
+    }
+    transfer.error = error;
     SetThreadpoolWait(transfer.wait.get(), nullptr, nullptr);
     // The one-shot callback has consumed its registration. A previous timeout
     // callback may be returning, but has released io_mutex and uses no context.
     transfer.wait.reset();
     transfer.event.reset();
     transfer.route = {};
-    if (!transfer.input || transfer.result <= 0) transfer.buffer.reset();
+    const auto count = error ? ReportedCount(transfer) : transfer.result;
+    if (!transfer.input || count <= 0) transfer.buffer.reset();
     if (!transfer.queued) {
       SendTransfer(transfer.request, transfer);
       active.erase(position);
@@ -879,7 +948,7 @@ struct UsbSession::Connection {
     std::lock_guard lock(io_mutex);
     for (auto& transfer : active) {
       if (transfer.queued && static_cast<uint64_t>(transfer.request) == token) {
-        return Number(CancelTransfer(transfer));
+        return Win32Boolean(CancelTransfer(transfer), "CancelIoEx/GetLastError");
       }
     }
     return Number(false);
@@ -949,15 +1018,24 @@ struct UsbSession::Connection {
   }
 
   void SendTransfer(int64_t request, const Transfer& transfer) {
+    const auto count = transfer.error ? ReportedCount(transfer) : transfer.result;
+    const char* source = transfer.error ? "WinUsb_GetOverlappedResult/GetLastError"
+        : transfer.result < 0 ? "WinUSB transfer/invalid byte count" : nullptr;
     Send(request, Status::ok, transfer.result, transfer.buffer.get(),
-         transfer.buffer ? static_cast<size_t>(transfer.result) : 0,
-         transfer.queued ? transfer.request : 0);
+         transfer.buffer ? static_cast<size_t>(count) : 0,
+         transfer.queued ? transfer.request : 0, source, transfer.error,
+         transfer.error ? count : -1);
   }
 
   void Send(int64_t request, Status status, int64_t value = 0,
-            const uint8_t* bytes = nullptr, size_t size = 0, int64_t token = 0) {
+            const uint8_t* bytes = nullptr, size_t size = 0, int64_t token = 0,
+            const char* source = nullptr, std::optional<DWORD> error = std::nullopt,
+            int64_t transferred = -1) {
     std::lock_guard lock(owner.mutex_);
-    if (owner.port_) PostReply(owner.port_, request, status, value, bytes, size, token);
+    if (owner.port_) {
+      PostReply(owner.port_, request, status, value, bytes, size, token,
+                source, error, transferred);
+    }
   }
 
   Reply Release(std::unique_lock<std::mutex>& lock, uint8_t number, uint8_t value) {
@@ -1005,11 +1083,12 @@ struct UsbSession::Connection {
     if (!device->valid || closing) return {Status::invalid};
     if (!active_configuration || !*active_configuration ||
         *active_configuration != configuration) return Number(false);
+    auto failure = Number(false);
     for (auto& function : functions) {
       if (!device->valid || closing) return {Status::invalid};
       if (function->configuration != configuration) continue;
       if (function->Retiring() || function->releasing == number) continue;
-      if (function->Acquire(number)) {
+      if (function->Acquire(number, failure)) {
         if (!device->valid || closing) return {Status::invalid};
         function->claimed.set(number);
         return Number(true);
@@ -1031,15 +1110,15 @@ struct UsbSession::Connection {
             return EqualsPath(function->instance_id, candidate.instance_id);
           });
       if (opened != functions.end()) continue;
-      auto function = OpenFunction(candidate, configuration);
-      const bool found = function && function->Acquire(number);
+      auto function = OpenFunction(candidate, configuration, failure);
+      const bool found = function && function->Acquire(number, failure);
       if (!device->valid || closing) return {Status::invalid};
       if (!found) continue;
       function->claimed.set(number);
       functions.push_back(std::make_unique<Function>(std::move(*function)));
       return Number(true);
     }
-    return Number(false);
+    return failure;
   }
 
   UsbSession& owner;
@@ -1182,7 +1261,7 @@ void CALLBACK UsbSession::RunCall(PTP_CALLBACK_INSTANCE instance,
   } catch (const std::exception& error) {
     reply = ExceptionReply(error, "UsbSession::RunCall");
   } catch (...) {
-    reply = {Status::native_error, 0, {}, "UsbSession::RunCall"};
+    reply = {Status::internal_error, 0, {}, "UsbSession::RunCall"};
   }
   const bool posted = session.Complete(*call, reply);
   if (call->op == Operation::bind && (!posted || reply.status != Status::ok)) {
@@ -1601,7 +1680,7 @@ Reply UsbSession::Call(Operation op, int64_t subject, int64_t related,
     case Operation::interface_position:
       return ReadDescriptor(*descriptors, op, a, b, c, d);
     default:
-      throw NativeFailure("Unknown USB Windows operation", "UsbSession::Call");
+      throw std::logic_error("Unknown USB Windows operation");
   }
 }
 

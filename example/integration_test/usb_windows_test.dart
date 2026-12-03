@@ -44,7 +44,7 @@ void main() {
     expect(device.getSpeed(), isNonNegative);
     expect(device.toString(), contains('vendorId=0x'));
 
-    final connection = (await manager.openDevice(device))!;
+    final connection = await manager.openDevice(device);
     addTearDown(connection.close);
 
     final raw = await connection.getRawDescriptors();

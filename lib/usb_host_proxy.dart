@@ -24,6 +24,7 @@
 /// completes pending I/O through the Windows thread pool. An IN transfer
 /// copies the received prefix into the caller's view. [UsbRequest]
 /// queues bulk or interrupt transfers and the connection receives completions.
+/// USB operations report known failures with [UsbException].
 ///
 /// Android Parcelable members (CREATOR, describeContents, writeToParcel and
 /// inherited parcel flags) are not part of this cross-platform API.
@@ -38,7 +39,7 @@ export 'src/usb_constants.dart' show UsbConstants;
 export 'src/usb_device.dart' show UsbDevice;
 export 'src/usb_device_connection.dart' show UsbDeviceConnection;
 export 'src/usb_endpoint.dart' show UsbEndpoint;
-export 'src/usb_exception.dart' show UsbException;
+export 'src/usb_exception.dart' show UsbErrorType, UsbException;
 export 'src/usb_interface.dart' show UsbInterface;
 export 'src/usb_manager.dart' show UsbManager;
 export 'src/usb_request.dart' show UsbRequest;

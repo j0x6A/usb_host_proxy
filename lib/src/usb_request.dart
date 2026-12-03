@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'android/android_usb.dart';
 import 'usb_device_connection.dart';
 import 'usb_endpoint.dart';
+import 'usb_exception.dart';
 import 'windows/windows_usb.dart';
 
 /// A reusable asynchronous request for a bulk or interrupt endpoint.
@@ -14,8 +15,7 @@ import 'windows/windows_usb.dart';
 /// After [queue] succeeds, wait for [UsbDeviceConnection.requestWait] to return
 /// this request before queueing it again, reinitializing or closing it. Closing
 /// the connection can also discard an outstanding transfer. Earlier calls can
-/// fail with Java's `IllegalStateException` as `JThrowable` on Android and
-/// [StateError] on Windows. Android can make the request available after its
+/// report [UsbErrorType.state]. Android can make the request available after its
 /// native wait has received the completion, before Dart delivers it. Windows
 /// keeps it busy until Dart handles the completion or discards it.
 class UsbRequest {
@@ -28,9 +28,9 @@ class UsbRequest {
 
   /// Byte count of the most recently delivered completion for this object.
   ///
-  /// Null until the first completion. On Windows, a failed or canceled
-  /// transfer also has a null count. Read it when
-  /// [UsbDeviceConnection.requestWait] returns this request.
+  /// Null until the first completion. A detected transfer failure throws
+  /// [UsbException]. Read the result when [UsbDeviceConnection.requestWait]
+  /// returns this request. Android reports the byte count exposed by the framework.
   int? get transferredLength =>
       _windows?.transferredLength ?? _android?.transferredLength;
 
@@ -48,22 +48,25 @@ class UsbRequest {
   /// Returns the endpoint associated with this request.
   ///
   /// The plugin returns null when there is no successful live binding, including
-  /// after Android returns false from initialization.
+  /// after Android declines initialization.
   UsbEndpoint? getEndpoint() => _windows?.getEndpoint() ?? _android?.getEndpoint();
 
   /// Initializes this request for [endpoint] on [connection].
   ///
-  /// Rebinding an idle request releases the old handle first. A false result
-  /// leaves the request unbound. A failed attempt to rebind a busy request
-  /// leaves the binding intact.
+  /// Rebinding an idle request releases the old handle first. If Android
+  /// declines initialization, the request remains unbound. A failed attempt to
+  /// rebind a busy request leaves the binding intact.
   /// On Windows, the endpoint's interface must be claimed before [queue].
-  Future<bool> initialize(
+  Future<void> initialize(
     UsbDeviceConnection connection,
     UsbEndpoint endpoint,
   ) async {
     final windows = _windows;
     return windows == null
-        ? _requireAndroid().initialize(connection, endpoint)
+        ? _requireAndroid('UsbRequest.initialize').initialize(
+            connection,
+            endpoint,
+          )
         : windows.initialize(connection, endpoint);
   }
 
@@ -75,20 +78,26 @@ class UsbRequest {
   /// and remains reserved until the transfer is delivered or discarded on close.
   /// A null buffer requests a zero-length transfer. Receive completion through
   /// [UsbDeviceConnection.requestWait].
-  Future<bool> queue(Uint8List? buffer, {int offset = 0, int? length}) async {
+  Future<void> queue(Uint8List? buffer, {int offset = 0, int? length}) async {
     final windows = _windows;
     return windows == null
-        ? _requireAndroid().queue(buffer, offset: offset, length: length)
+        ? _requireAndroid('UsbRequest.queue').queue(
+            buffer,
+            offset: offset,
+            length: length,
+          )
         : windows.queue(buffer, offset: offset, length: length);
   }
 
   /// Requests cancellation of a queued operation; returns native acceptance.
   ///
-  /// An unbound request or a released handle returns false. On Windows, this
-  /// also returns false if the current submission has already completed.
+  /// An unbound request or a released handle returns false. Android exposes
+  /// the framework's boolean decision. Windows returns false when no I/O
+  /// remains to cancel and throws [UsbException] for other native failures.
   /// Use [UsbDeviceConnection.requestWait] to receive a canceled transfer,
   /// or close the connection to discard it.
-  Future<bool> cancel() async => _windows?.cancel() ?? _requireAndroid().cancel();
+  Future<bool> cancel() async =>
+      _windows?.cancel() ?? _requireAndroid('UsbRequest.cancel').cancel();
 
   /// Releases request resources.
   ///
@@ -99,8 +108,12 @@ class UsbRequest {
     await (_windows?.close() ?? _android?.close());
   }
 
-  AndroidUsbRequest _requireAndroid() {
+  AndroidUsbRequest _requireAndroid(String operation) {
     return _android ??
-        (throw UnsupportedError('USB request transport is not implemented'));
+        (throw UsbException(
+          'USB request transport is not implemented',
+          type: UsbErrorType.unsupported,
+          source: '$operation/Dart',
+        ));
   }
 }

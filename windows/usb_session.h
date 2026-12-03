@@ -17,7 +17,7 @@ namespace usb_host_proxy {
 
 enum class Status : int32_t {
   ok, invalid, foreign, range, preclaim, absent, native_error,
-  argument, timeout,
+  argument, timeout, internal_error,
 };
 
 // Operation numbers shared with the Windows Dart adapter.
@@ -64,6 +64,9 @@ struct Reply {
   int64_t value = 0;
   std::vector<uint8_t> data;
   const char* error_source = nullptr;
+  // Extra diagnostics for asynchronous replies that retain their native result.
+  std::optional<DWORD> win32_error = std::nullopt;
+  int64_t transferred = -1;
 };
 
 DWORD Win32ErrorCode(const std::exception& error) noexcept;

@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'android/android_usb.dart';
 import 'usb_configuration.dart';
+import 'usb_exception.dart';
 import 'usb_interface.dart';
 import 'windows/windows_usb.dart';
 
@@ -12,8 +13,8 @@ import 'windows/windows_usb.dart';
 /// Windows views refer to the session's attachment snapshot, which is invalidated
 /// on observed removal or session termination. In either backend, every saved
 /// device/configuration/interface/endpoint view then fails descriptor access.
-/// Android throws a `JThrowable` carrying Java's `IllegalStateException` and
-/// Windows throws [StateError]. The name, equality and hash remain available.
+/// Such access reports [UsbErrorType.state]. The name, equality and hash remain
+/// available.
 /// `toString()` uses an unavailable summary. Dart may retain JNI references to
 /// inert Android views until GC. These views hold no USB descriptor after invalidation.
 /// A name or platform ID is not a persistent hardware identity and may be reused.
@@ -77,7 +78,7 @@ abstract class UsbDevice {
   /// checking session ownership and device validity. This does not refresh the
   /// descriptor by name. Once Java completes the read, delayed delivery preserves
   /// that result even if the device is subsequently invalidated.
-  /// USB permission may be required; failures remain errors, not synthetic null.
+  /// USB permission may be required. Read failures throw [UsbException].
   Future<String?> getSerialNumber();
 
   /// Returns the last operating speed reported by the Windows USB hub.
@@ -85,9 +86,8 @@ abstract class UsbDevice {
   /// The value is a `USB_DEVICE_SPEED` code from `UsbConstants`. SuperSpeed
   /// includes higher speeds when the hub reports them. This cached getter does
   /// not require a WinUSB driver, a connection, or an interface claim.
-  /// Throws `UsbException` if the hub snapshot is unavailable, or [StateError]
-  /// if the view was invalidated.
-  /// On Android, throws [UnsupportedError].
+  /// Throws [UsbException] if the hub snapshot is unavailable or the view was
+  /// invalidated. On Android this reports [UsbErrorType.unsupported].
   int getSpeed();
 
   /// Returns idVendor.
@@ -100,7 +100,7 @@ abstract class UsbDevice {
   /// device or one of its functions.
   ///
   /// This does not claim a function or guarantee that a later claim will succeed.
-  /// On Android, throws [UnsupportedError].
+  /// On Android this reports [UsbErrorType.unsupported].
   bool isWinUsbSupported();
 
   /// Android's static getDeviceId(String), renamed to avoid an instance conflict.

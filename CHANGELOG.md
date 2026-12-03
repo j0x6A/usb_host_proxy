@@ -1,3 +1,14 @@
+## 0.7.1
+
+- Report USB operation failures as `UsbException` with `UsbErrorType`, a
+  diagnostic message, a numeric value and its source on Android and Windows.
+- Opening a device, waiting for a request and reading a pipe policy return
+  non-null results. Commands whose only success result was `true` now return
+  `Future<void>`. Permission decisions and cancellation still return `bool`.
+- `requestWait()` returns the original completed request. On Windows,
+  `transferredLength` throws on detected transfer failure after available IN
+  bytes have been delivered. Android preserves the framework's completion count.
+
 ## 0.7.0
 
 - `UsbException` now implements `Exception` and exposes `message`, optional

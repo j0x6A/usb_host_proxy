@@ -1,3 +1,4 @@
+import 'usb_exception.dart';
 import 'usb_interface.dart';
 
 /// USB configuration descriptor.
@@ -5,8 +6,7 @@ import 'usb_interface.dart';
 /// This is descriptor information, not the connection's selected configuration.
 /// Android reads the original framework object through JNI; Windows reads its
 /// cached descriptor snapshot. Device removal or session termination invalidates
-/// the view and its saved child objects. Further reads throw Java's
-/// `IllegalStateException` as `JThrowable` on Android and [StateError] on Windows.
+/// the view and its saved child objects. Further reads report [UsbErrorType.state].
 abstract class UsbConfiguration {
   /// Returns bConfigurationValue, not the configuration's list index.
   int getId();

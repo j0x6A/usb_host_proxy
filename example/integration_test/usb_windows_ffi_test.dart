@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -62,7 +61,7 @@ void main() {
               'message',
               'USB device descriptor unavailable',
             )
-            .having((error) => error.value, 'native code', isNull)
+            .having((error) => error.value, 'native code', 0)
             .having(
               (error) => error.source,
               'source',
@@ -134,16 +133,18 @@ void main() {
 
     target[3] = 13;
     controls.setReadMode(WindowsReadMode.refused);
-    expect(
-      await connection.bulkTransfer(input, inputView, offset: 2, length: 3),
-      -1,
+    await expectLater(
+      connection.bulkTransfer(input, inputView, offset: 2, length: 3),
+      throwsA(isA<UsbException>()
+          .having((error) => error.value, 'Win32 code', 31)
+          .having((error) => error.source, 'source', endsWith('/WinUsb_ReadPipe/GetLastError'))),
     );
     expect(target, [10, 11, 12, 13, 14, 15, 16, 17]);
 
     controls.setReadMode(WindowsReadMode.pending);
     final elapsed = Stopwatch()..start();
-    expect(
-      await connection
+    await expectLater(
+      connection
           .bulkTransfer(
             input,
             inputView,
@@ -155,7 +156,7 @@ void main() {
             _deadline,
             onTimeout: () => fail('bulkTransfer exceeded the test deadline'),
           ),
-      -1,
+      throwsA(_abortedTransfer),
     );
     expect(elapsed.elapsedMilliseconds, greaterThanOrEqualTo(_usbTimeoutMs));
     expect(target, [10, 11, 12, 13, 14, 15, 16, 17]);
@@ -222,20 +223,20 @@ void main() {
     final first = await _open(manager, device);
     final second = await _open(manager, device);
     final intf = device.getInterface(0);
-    await expectLater(manager.hasPermission(device), throwsUnsupportedError);
-    await expectLater(manager.requestPermission(device), throwsUnsupportedError);
+    await expectLater(manager.hasPermission(device), _throwsUsb(UsbErrorType.unsupported));
+    await expectLater(manager.requestPermission(device), _throwsUsb(UsbErrorType.unsupported));
     await expectLater(
       manager.requestPermissionWithPendingIntent(device, _UnusedIntent()),
-      throwsUnsupportedError,
+      _throwsUsb(UsbErrorType.unsupported),
     );
-    await expectLater(first.getFileDescriptor(), throwsUnsupportedError);
+    await expectLater(first.getFileDescriptor(), _throwsUsb(UsbErrorType.unsupported));
     await expectLater(
       first.claimInterface(intf, force: true),
-      throwsUnsupportedError,
+      _throwsUsb(UsbErrorType.unsupported),
     );
 
     final requiresClaim = throwsA(
-      isA<StateError>().having(
+      isA<UsbException>().having((error) => error.type, 'type', UsbErrorType.state).having(
         (error) => error.message,
         'message',
         'Not possible before claimInterface under Windows x64',
@@ -272,25 +273,26 @@ void main() {
       requiresClaim,
     );
     await expectLater(first.setInterface(intf), requiresClaim);
+    await expectLater(first.releaseInterface(intf), _throwsUsb(UsbErrorType.state));
 
     await expectLater(
       first.getDescriptor(intf, 3, 0, languageId: 0x10000, length: 18),
-      throwsRangeError,
+      _throwsUsb(UsbErrorType.range),
     );
     await expectLater(
       first.getDescriptor(intf, 1, 0, length: -1),
-      throwsRangeError,
+      _throwsUsb(UsbErrorType.range),
     );
-    await expectLater(first.getPowerPolicy(intf, 0x100000000), throwsRangeError);
+    await expectLater(first.getPowerPolicy(intf, 0x100000000), _throwsUsb(UsbErrorType.range));
     await expectLater(
       first.setPowerPolicy(intf, -1, Uint8List(1)),
-      throwsRangeError,
+      _throwsUsb(UsbErrorType.range),
     );
 
     await _expectNoCompletion(first);
     final endpoint = intf.getEndpoint(0);
     final request = UsbRequest();
-    expect(await request.initialize(first, endpoint), isTrue);
+    await request.initialize(first, endpoint);
     expect(request.getEndpoint(), same(endpoint));
     await expectLater(request.queue(null), requiresClaim);
     expect(await request.cancel(), isFalse);
@@ -299,8 +301,8 @@ void main() {
 
     await first.close().timeout(_deadline);
     await first.close().timeout(_deadline);
-    await expectLater(first.getRawDescriptors(), throwsStateError);
-    expect(await second.claimInterface(intf), isTrue);
+    await expectLater(first.getRawDescriptors(), _throwsUsb(UsbErrorType.state));
+    await second.claimInterface(intf);
     expect(await second.getDescriptor(intf, 1, 0, length: 18), [1, 0, 0, 0, 3]);
     final controls = WindowsUsbFixture();
     final pipe = intf.getEndpoint(2);
@@ -309,7 +311,7 @@ void main() {
       (WindowsPipeOperation.abort, second.abortPipe),
       (WindowsPipeOperation.flush, second.flushPipe),
     ]) {
-      expect(await call(intf, pipe), isTrue, reason: operation.name);
+      await call(intf, pipe);
       expect(
         controls.takePipeCall(operation, 3, 0x84),
         isTrue,
@@ -318,11 +320,15 @@ void main() {
     }
     const policy = UsbConstants.AUTO_CLEAR_STALL;
     expect(await second.getPipePolicy(intf, pipe, policy), [0]);
-    expect(
-      await second.setPipePolicy(intf, pipe, policy, Uint8List.fromList([1])),
-      isTrue,
-    );
+    await second.setPipePolicy(intf, pipe, policy, Uint8List.fromList([1]));
     expect(await second.getPipePolicy(intf, pipe, policy), [1]);
+    await expectLater(
+      second.getPipePolicy(intf, pipe, 0),
+      throwsA(isA<UsbException>()
+          .having((error) => error.type, 'type', UsbErrorType.argument)
+          .having((error) => error.value, 'Win32 code', 87)
+          .having((error) => error.source, 'source', endsWith('/WinUsb_GetPipePolicy/GetLastError'))),
+    );
   }, skip: !fixture);
 
   testWidgets('Two accepted requests can complete in a different order', (
@@ -337,23 +343,23 @@ void main() {
     final ready = UsbRequest();
     final heldBytes = Uint8List.fromList([1, 2, 3, 4, 5, 6]);
     final readyBytes = Uint8List.fromList([7, 8, 9]);
-    expect(await held.initialize(connection, interrupt), isTrue);
-    expect(await ready.initialize(connection, bulk), isTrue);
+    await held.initialize(connection, interrupt);
+    await ready.initialize(connection, bulk);
 
     controls.setReadMode(WindowsReadMode.pending);
     final heldView = Uint8List.sublistView(heldBytes, 1, 5);
-    expect(await held.queue(heldView, offset: 1, length: 2), isTrue);
+    await held.queue(heldView, offset: 1, length: 2);
     final elapsed = Stopwatch()..start();
     await _expectNoCompletion(connection, timeout: _usbTimeoutMs);
     expect(elapsed.elapsedMilliseconds, greaterThanOrEqualTo(_usbTimeoutMs));
-    await expectLater(held.queue(heldView), throwsStateError);
-    await expectLater(held.initialize(connection, bulk), throwsStateError);
+    await expectLater(held.queue(heldView), _throwsUsb(UsbErrorType.state));
+    await expectLater(held.initialize(connection, bulk), _throwsUsb(UsbErrorType.state));
     expect(held.getEndpoint(), same(interrupt));
 
     controls.setReadMode(WindowsReadMode.inlineResult);
-    expect(await ready.queue(readyBytes, offset: 1), isTrue);
+    await ready.queue(readyBytes, offset: 1);
     expect(await ready.cancel(), isFalse);
-    await expectLater(ready.close(), throwsStateError);
+    await expectLater(ready.close(), _throwsUsb(UsbErrorType.state));
     expect(ready.transferredLength, isNull);
     expect(readyBytes, [7, 8, 9]);
     expect(await connection.requestWait(timeout: 5000), same(ready));
@@ -381,10 +387,10 @@ void main() {
     final ready = UsbRequest();
     final heldBytes = Uint8List(1);
     final readyBytes = Uint8List(1);
-    expect(await held.initialize(connection, intf.getEndpoint(0)), isTrue);
-    expect(await ready.initialize(connection, intf.getEndpoint(2)), isTrue);
+    await held.initialize(connection, intf.getEndpoint(0));
+    await ready.initialize(connection, intf.getEndpoint(2));
     controls.setReadMode(WindowsReadMode.pending);
-    expect(await held.queue(heldBytes).timeout(_deadline), isTrue);
+    await held.queue(heldBytes).timeout(_deadline);
 
     Future<Object?> waitForRequest({int? timeout}) =>
         connection.requestWait(timeout: timeout).then<Object?>(
@@ -405,7 +411,7 @@ void main() {
     // Only the two still-pending waits can see the completions below.
     await controls.waitForRegistrations(registrations + 3, _deadline);
     controls.setReadMode(WindowsReadMode.inlineResult);
-    expect(await ready.queue(readyBytes).timeout(_deadline), isTrue);
+    await ready.queue(readyBytes).timeout(_deadline);
     controls.completeRead(0x24);
 
     expect(
@@ -428,38 +434,55 @@ void main() {
     final manager = UsbManager();
     final (connection, intf) = await _claim(manager, await _device(manager));
     final request = UsbRequest();
-    expect(await request.initialize(connection, intf.getEndpoint(0)), isTrue);
-    expect(await request.queue(Uint8List(1)), isTrue);
+    await request.initialize(connection, intf.getEndpoint(0));
+    await request.queue(Uint8List(1));
     expect(await connection.requestWait(timeout: 5000), same(request));
     expect(request.transferredLength, 1);
 
     final bytes = Uint8List.fromList([1, 2, 3]);
     controls.setReadMode(WindowsReadMode.refused);
-    expect(await request.queue(bytes, offset: 1), isFalse);
+    await expectLater(
+      request.queue(bytes, offset: 1),
+      throwsA(isA<UsbException>().having((error) => error.value, 'Win32 code', 31)),
+    );
     expect(await request.cancel(), isFalse);
     await _expectNoCompletion(connection);
     expect(request.transferredLength, 1);
     expect(bytes, [1, 2, 3]);
 
     controls.setReadMode(WindowsReadMode.pending);
-    expect(await request.queue(bytes, offset: 1), isTrue);
+    await request.queue(bytes, offset: 1);
     expect(await request.cancel(), isTrue);
-    await expectLater(request.close(), throwsStateError);
+    await expectLater(request.close(), _throwsUsb(UsbErrorType.state));
     expect(request.transferredLength, 1);
     expect(await connection.requestWait(timeout: 5000), same(request));
-    expect(request.transferredLength, isNull);
+    expect(() => request.transferredLength, throwsA(_abortedTransfer));
     expect(bytes, [1, 2, 3]);
     await _expectNoCompletion(connection);
 
+    controls.setReadMode(WindowsReadMode.failedCompletion);
+    await request.queue(bytes, offset: 1);
+    controls.completeRead(0x24);
+    expect(await connection.requestWait(timeout: 5000), same(request));
+    expect(bytes, [1, 0x24, 3]);
+    expect(
+      () => request.transferredLength,
+      throwsA(isA<UsbException>()
+          .having((error) => error.type, 'type', UsbErrorType.timeout)
+          .having((error) => error.value, 'bytes transferred', 1)
+          .having((error) => error.message, 'message', contains('Win32 error 121'))
+          .having((error) => error.source, 'source', endsWith('/WinUsb_GetOverlappedResult/GetLastError/bytes transferred'))),
+    );
+
     controls.setReadMode(WindowsReadMode.inlineResult);
-    expect(await request.queue(null), isTrue);
+    await request.queue(null);
     expect(await connection.requestWait(timeout: 5000), same(request));
     expect(request.transferredLength, 0);
 
     final output = intf.getEndpoint(1);
-    expect(await request.initialize(connection, output), isTrue);
+    await request.initialize(connection, output);
     expect(request.getEndpoint(), same(output));
-    expect(await request.queue(Uint8List.fromList([0xfe, 0x51, 0x42])), isTrue);
+    await request.queue(Uint8List.fromList([0xfe, 0x51, 0x42]));
     expect(request.transferredLength, 0);
     expect(await connection.requestWait(timeout: 5000), same(request));
     expect(request.transferredLength, 1);
@@ -478,11 +501,11 @@ void main() {
       final readyBytes = Uint8List.fromList([1, 2, 3]);
       final heldBytes = Uint8List.fromList([4, 5, 6]);
       final input = intf.getEndpoint(0);
-      expect(await ready.initialize(connection, input), isTrue);
-      expect(await held.initialize(connection, input), isTrue);
-      expect(await ready.queue(readyBytes), isTrue);
+      await ready.initialize(connection, input);
+      await held.initialize(connection, input);
+      await ready.queue(readyBytes);
       controls.setReadMode(WindowsReadMode.pending);
-      expect(await held.queue(heldBytes), isTrue);
+      await held.queue(heldBytes);
       // The second submission has reached WinUSB, after the inline completion
       // on this connection. The test deliberately leaves both unreceived.
 
@@ -500,7 +523,7 @@ void main() {
         expect(removed, device);
         expect(removed.getDeviceName(), windowsFixtureDeviceName);
         expect(removed.hashCode, hash);
-        expect(removed.getSpeed, throwsStateError);
+        expect(removed.getSpeed, _throwsUsb(UsbErrorType.state));
         expect(
           await manager.getDeviceList(),
           isNot(contains(windowsFixtureDeviceName)),
@@ -509,7 +532,7 @@ void main() {
         await connection.close().timeout(_deadline);
       }
 
-      await expectLater(connection.getRawDescriptors(), throwsStateError);
+      await expectLater(connection.getRawDescriptors(), _throwsUsb(UsbErrorType.state));
       expect(readyBytes, [1, 2, 3]);
       expect(heldBytes, [4, 5, 6]);
       for (final request in [ready, held]) {
@@ -530,12 +553,12 @@ void main() {
         expect(current.getDeviceId(), isNot(id));
         expect(current, isNot(device));
         expect(await _device(manager), current);
-        expect(device.getSpeed, throwsStateError);
+        expect(device.getSpeed, _throwsUsb(UsbErrorType.state));
       }
       final (next, nextInterface) = await _claim(manager, current);
       final reusedBytes = Uint8List(1);
-      expect(await held.initialize(next, nextInterface.getEndpoint(2)), isTrue);
-      expect(await held.queue(reusedBytes), isTrue);
+      await held.initialize(next, nextInterface.getEndpoint(2));
+      await held.queue(reusedBytes);
       expect(await next.requestWait(timeout: 5000), same(held));
       expect(held.transferredLength, 1);
       expect(reusedBytes, [0x63]);
@@ -552,7 +575,6 @@ Future<UsbDevice> _device(UsbManager manager) async {
 
 Future<UsbDeviceConnection> _open(UsbManager manager, UsbDevice device) async {
   final connection = await manager.openDevice(device).timeout(_deadline);
-  if (connection == null) fail('Could not open the Windows fixture device');
   addTearDown(() => connection.close().timeout(_deadline));
   return connection;
 }
@@ -563,7 +585,7 @@ Future<(UsbDeviceConnection, UsbInterface)> _claim(
 ) async {
   final connection = await _open(manager, device);
   final intf = device.getInterface(0);
-  expect(await connection.claimInterface(intf).timeout(_deadline), isTrue);
+  await connection.claimInterface(intf).timeout(_deadline);
   return (connection, intf);
 }
 
@@ -576,8 +598,21 @@ Future<void> _expectNoCompletion(
     onTimeout: () =>
         fail('requestWait(timeout: $timeout) exceeded the test deadline'),
   ),
-  throwsA(isA<TimeoutException>()),
+  _throwsUsb(UsbErrorType.timeout),
 );
+
+Matcher _throwsUsb(UsbErrorType type) =>
+    throwsA(isA<UsbException>().having((error) => error.type, 'type', type));
+
+final _abortedTransfer = isA<UsbException>()
+    .having((error) => error.type, 'type', UsbErrorType.other)
+    .having(
+      (error) => error.source.endsWith('/bytes transferred')
+          ? error.value == 0 && error.message.contains('Win32 error 995')
+          : error.value == 995,
+      'cancellation diagnostics',
+      isTrue,
+    );
 
 final class _UnusedIntent implements JObject {
   @override

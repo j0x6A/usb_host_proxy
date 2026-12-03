@@ -2,6 +2,7 @@ import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jni/jni.dart';
+import 'package:usb_host_proxy/usb_host_proxy.dart';
 
 const androidFixtureDeadline = Duration(seconds: 5);
 
@@ -56,39 +57,26 @@ final class AndroidTransferFixture {
   }
 }
 
-Matcher javaError(String className) => isA<JThrowable>().having(
-  (error) => JClass.forName(className).use(error.isInstanceOf),
-  'Java class',
-  isTrue,
-);
+TypeMatcher<UsbException> androidError(String className) => isA<UsbException>()
+    .having((error) => error.source, 'source', endsWith('/$className'))
+    .having((error) => error.type, 'type', switch (className) {
+      'java.lang.IllegalArgumentException' => UsbErrorType.argument,
+      'java.lang.IllegalStateException' => UsbErrorType.state,
+      'java.util.concurrent.TimeoutException' => UsbErrorType.timeout,
+      _ => UsbErrorType.other,
+    })
+    .having((error) => error.value, 'value', 0);
 
-Future<void> expectJavaError(
+Future<void> expectAndroidError(
   Future<void> operation,
   String className, {
   String? message,
   String? javaFrame,
   String? cause,
 }) async {
-  try {
-    await operation;
-    fail('Expected $className');
-  } on JThrowable catch (error) {
-    try {
-      expect(error, javaError(className));
-      if (message != null) expect(error.message, contains(message));
-      if (javaFrame != null) expect(error.javaStackTrace, contains(javaFrame));
-      if (cause != null) {
-        JClass.forName('java.lang.Throwable').use((type) {
-          final originalCause = type
-              .instanceMethodId('getCause', '()Ljava/lang/Throwable;')
-              .callNullable(error, JObject.type, []);
-          originalCause.use((value) {
-            expect(value?.toString(), contains(cause));
-          });
-        });
-      }
-    } finally {
-      error.release();
-    }
+  var matcher = androidError(className);
+  for (final detail in [message, javaFrame, cause].whereType<String>()) {
+    matcher = matcher.having((error) => error.message, 'message', contains(detail));
   }
+  await expectLater(operation, throwsA(matcher));
 }

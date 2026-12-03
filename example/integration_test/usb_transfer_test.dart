@@ -50,7 +50,7 @@ void main() {
     input = intf.getEndpoint(0);
     output = intf.getEndpoint(1);
     unsupported = intf.getEndpoint(2);
-    connection = (await manager.openDevice(device))!;
+    connection = await manager.openDevice(device);
     addTearDown(() async {
       fixture.action('resumeTransfer');
       await connection.close().timeout(deadline);
@@ -66,13 +66,13 @@ void main() {
     expect(device.toString(), 'framework USB device');
 
     const oversized = 0x100000000;
-    expect(() => device.getConfiguration(oversized), throwsRangeError);
-    expect(() => device.getInterface(oversized), throwsRangeError);
-    expect(() => configuration.getInterface(oversized), throwsRangeError);
-    expect(() => intf.getEndpoint(oversized), throwsRangeError);
+    expect(() => device.getConfiguration(oversized), _throwsUsb(UsbErrorType.range));
+    expect(() => device.getInterface(oversized), _throwsUsb(UsbErrorType.range));
+    expect(() => configuration.getInterface(oversized), _throwsUsb(UsbErrorType.range));
+    expect(() => intf.getEndpoint(oversized), _throwsUsb(UsbErrorType.range));
     await expectLater(
       UsbDevice.getDeviceNameFromId(oversized),
-      throwsRangeError,
+      _throwsUsb(UsbErrorType.range),
     );
   });
 
@@ -80,7 +80,7 @@ void main() {
     final device = (await manager.getDeviceList()).values.single;
     final intf = device.getInterface(0);
     final unsupported = throwsA(
-      isA<UnsupportedError>().having(
+      isA<UsbException>().having((error) => error.type, 'type', UsbErrorType.unsupported).having(
         (error) => error.message,
         'message',
         'Unsupported feature under Android',
@@ -91,7 +91,7 @@ void main() {
     await manager.requestPermissionWithPendingIntent(device, intent);
     final wrongIntent = 'not a PendingIntent'.toJString();
     addTearDown(wrongIntent.release);
-    await expectJavaError(
+    await expectAndroidError(
       manager.requestPermissionWithPendingIntent(device, wrongIntent),
       _illegalArgument,
     );
@@ -149,10 +149,7 @@ void main() {
   ) async {
     final device = (await manager.getDeviceList()).values.single;
     final intf = device.getInterface(0);
-    expect(
-      await connection.claimInterface(intf, force: true).timeout(deadline),
-      isTrue,
-    );
+    await connection.claimInterface(intf, force: true).timeout(deadline);
     expect(fixture.count('forcedClaimCount'), 1);
   });
 
@@ -213,22 +210,28 @@ void main() {
     expect(bytes, [0, 0xfe, 0x51, 0x42, 2]);
   });
 
-  testWidgets('preserves negative and zero results and Android errors', (
+  testWidgets('preserves zero results and Android transfer diagnostics', (
     _,
   ) async {
     expect(await control(3, null), 0);
     expect(await control(7, Uint8List(0).asUnmodifiableView(), type: 0xc0), 0);
     final bytes = Uint8List.fromList([1, 2, 3]);
-    expect(await control(6, bytes, type: 0xc0, timeout: 95), -7);
+    await expectLater(
+      control(6, bytes, type: 0xc0, timeout: 95),
+      throwsA(isA<UsbException>()
+          .having((error) => error.type, 'type', UsbErrorType.other)
+          .having((error) => error.value, 'value', -7)
+          .having((error) => error.source, 'source', endsWith('/Android/negative result'))),
+    );
     expect(bytes, [1, 2, 3]);
-    await expectJavaError(
+    await expectAndroidError(
       control(4, null),
       _illegalArgument,
       message: 'invalid setup',
       javaFrame: 'TransferFixture.rejectSetup',
       cause: 'fixture rejected the setup packet',
     );
-    await expectJavaError(
+    await expectAndroidError(
       control(5, null),
       'java.lang.SecurityException',
       message: 'USB access denied',
@@ -238,21 +241,21 @@ void main() {
   testWidgets(
     'rejects invalid slices, read-only IN and out-of-range JNI ints',
     (_) async {
-      await expectLater(control(3, null, offset: 1), throwsRangeError);
-      await expectLater(control(3, null, length: 1), throwsRangeError);
+      await expectLater(control(3, null, offset: 1), _throwsUsb(UsbErrorType.range));
+      await expectLater(control(3, null, length: 1), _throwsUsb(UsbErrorType.range));
       await expectLater(
         connection.bulkTransfer(input, Uint8List(3), offset: 2, length: 2),
-        throwsRangeError,
+        _throwsUsb(UsbErrorType.range),
       );
       await expectLater(
         connection.bulkTransfer(input, Uint8List(3).asUnmodifiableView()),
-        throwsArgumentError,
+        _throwsUsb(UsbErrorType.argument),
       );
       await expectLater(
         control(3, null, timeout: 0x80000000),
-        throwsRangeError,
+        _throwsUsb(UsbErrorType.range),
       );
-      await expectLater(control(0x80000000, null), throwsRangeError);
+      await expectLater(control(0x80000000, null), _throwsUsb(UsbErrorType.range));
     },
   );
 
@@ -263,26 +266,23 @@ void main() {
       final send = UsbRequest();
       final context = Object();
       receive.setClientData(context);
-      expect(await receive.initialize(connection, input), isTrue);
-      expect(await send.initialize(connection, output), isTrue);
+      await receive.initialize(connection, input);
+      await send.initialize(connection, output);
       expect(receive.getEndpoint(), same(input));
       expect(receive.transferredLength, isNull);
       final target = Uint8List.fromList([10, 11, 12, 13, 14, 15, 16]);
       final source = Uint8List.fromList([0, 0, 0xfe, 0x51, 0x42, 0]);
-      expect(
-        await receive.queue(
-          Uint8List.sublistView(target, 1, 6),
-          offset: 1,
-          length: 3,
-        ),
-        isTrue,
+      await receive.queue(
+        Uint8List.sublistView(target, 1, 6),
+        offset: 1,
+        length: 3,
       );
       final sent = send.queue(
         Uint8List.sublistView(source, 1, 5).asUnmodifiableView(),
         offset: 1,
       );
       source[2] = 0;
-      expect(await sent, isTrue);
+      await sent;
       expect(target, [10, 11, 12, 13, 14, 15, 16]);
 
       expect(await connection.requestWait(timeout: 0), same(send));
@@ -300,24 +300,24 @@ void main() {
     _,
   ) async {
     final request = UsbRequest();
-    expect(await request.initialize(connection, input), isTrue);
-    expect(await request.initialize(connection, unsupported), isFalse);
+    await request.initialize(connection, input);
+    await expectLater(request.initialize(connection, unsupported), _throwsUsb(UsbErrorType.other));
     expect(request.getEndpoint(), isNull);
-    await expectLater(request.queue(null), throwsStateError);
-    expect(await request.initialize(connection, output), isTrue);
+    await expectLater(request.queue(null), _throwsUsb(UsbErrorType.state));
+    await request.initialize(connection, output);
     expect(request.getEndpoint(), same(output));
 
-    expect(await request.queue(null), isTrue);
+    await request.queue(null);
     expect(await request.cancel(), isTrue);
-    await expectJavaError(request.close(), _illegalState);
-    await expectJavaError(request.initialize(connection, input), _illegalState);
+    await expectAndroidError(request.close(), _illegalState);
+    await expectAndroidError(request.initialize(connection, input), _illegalState);
     expect(request.getEndpoint(), same(output));
     expect(await connection.requestWait(timeout: 0), same(request));
     expect(request.transferredLength, 0);
     await Future.wait([request.close(), request.close()]);
     expect(await request.cancel(), isFalse);
     expect(request.getEndpoint(), isNull);
-    expect(await request.initialize(connection, input), isTrue);
+    await request.initialize(connection, input);
     await request.close();
   });
 
@@ -325,14 +325,14 @@ void main() {
     _,
   ) async {
     final device = (await manager.getDeviceList()).values.single;
-    final nextConnection = (await manager.openDevice(device))!;
+    final nextConnection = await manager.openDevice(device);
     addTearDown(nextConnection.close);
     final request = UsbRequest();
-    expect(await request.initialize(connection, input), isTrue);
-    expect(await request.initialize(nextConnection, output), isTrue);
+    await request.initialize(connection, input);
+    await request.initialize(nextConnection, output);
     await connection.close();
     expect(request.getEndpoint(), same(output));
-    expect(await request.queue(null), isTrue);
+    await request.queue(null);
     expect(await nextConnection.requestWait(timeout: 0), same(request));
     await request.close();
   });
@@ -341,18 +341,18 @@ void main() {
     'queued IN validates slices and distinguishes timeout from native null',
     (_) async {
       final request = UsbRequest();
-      expect(await request.initialize(connection, input), isTrue);
-      await expectLater(request.queue(null, offset: 1), throwsRangeError);
+      await request.initialize(connection, input);
+      await expectLater(request.queue(null, offset: 1), _throwsUsb(UsbErrorType.range));
       await expectLater(
         request.queue(Uint8List(1).asUnmodifiableView()),
-        throwsArgumentError,
+        _throwsUsb(UsbErrorType.argument),
       );
       await expectLater(
         connection.requestWait(timeout: -1),
-        throwsArgumentError,
+        _throwsUsb(UsbErrorType.range),
       );
       for (final timeout in [0, 20]) {
-        await expectJavaError(
+        await expectAndroidError(
           connection.requestWait(timeout: timeout).timeout(
             deadline,
             onTimeout: () => fail('JNI requestWait exceeded the test deadline'),
@@ -360,9 +360,15 @@ void main() {
           _timeout,
         );
       }
-      expect(await request.queue(Uint8List(0).asUnmodifiableView()), isTrue);
+      await request.queue(Uint8List(0).asUnmodifiableView());
       fixture.action('failNextWait');
-      expect(await connection.requestWait(timeout: 0), isNull);
+      await expectLater(
+        connection.requestWait(timeout: 0),
+        throwsA(isA<UsbException>()
+            .having((error) => error.type, 'type', UsbErrorType.other)
+            .having((error) => error.value, 'value', 0)
+            .having((error) => error.source, 'source', endsWith('/Android/null result'))),
+      );
       // The queued request is available immediately, so Java forwards the full budget.
       const waitTimeout = 1000;
       expect(
@@ -379,7 +385,7 @@ void main() {
     _,
   ) async {
     final request = UsbRequest();
-    expect(await request.initialize(connection, input), isTrue);
+    await request.initialize(connection, input);
     final waits = [
       for (var i = 0; i < 2; i++)
         connection.requestWait().then<Object?>(
@@ -387,20 +393,11 @@ void main() {
           onError: (Object error) => error,
         ),
     ];
-    expect(await request.queue(null), isTrue);
+    await request.queue(null);
     expect(await Future.any(waits).timeout(deadline), same(request));
     await connection.close().timeout(deadline);
     final results = await Future.wait(waits).timeout(deadline);
-    try {
-      expect(
-        results,
-        unorderedEquals([same(request), javaError(_illegalState)]),
-      );
-    } finally {
-      for (final error in results.whereType<JThrowable>()) {
-        error.release();
-      }
-    }
+    expect(results, unorderedEquals([same(request), androidError(_illegalState)]));
     expect(fixture.count('untimedWaitCount'), 1);
     await request.close();
   });
@@ -411,8 +408,8 @@ void main() {
       (_) async {
         final request = UsbRequest();
         final target = Uint8List.fromList([1, 2, 3]);
-        expect(await request.initialize(connection, input), isTrue);
-        expect(await request.queue(target), isTrue);
+        await request.initialize(connection, input);
+        await request.queue(target);
         if (detach) {
           fixture.action('removeDevice');
           expect(await manager.getDeviceList(), isEmpty);
@@ -442,14 +439,14 @@ void main() {
         if (detach) {
           fixture.action('removeDevice');
           expect(await manager.getDeviceList(), isEmpty);
-          await expectJavaError(
+          await expectAndroidError(
             connection.bulkTransfer(input, null),
             _illegalState,
           );
         }
         var closeCompleted = false;
         final closed = connection.close().then((_) => closeCompleted = true);
-        await expectJavaError(control(3, null), _illegalState);
+        await expectAndroidError(control(3, null), _illegalState);
         expect(closeCompleted, isFalse);
         fixture.action('resumeTransfer');
         await bulkCheck.timeout(deadline);
@@ -460,3 +457,6 @@ void main() {
     });
   }
 }
+
+Matcher _throwsUsb(UsbErrorType type) =>
+    throwsA(isA<UsbException>().having((error) => error.type, 'type', type));

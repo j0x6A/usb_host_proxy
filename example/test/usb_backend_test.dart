@@ -11,11 +11,13 @@ void main() {
         'UsbDeviceConnection.getDescriptor/Windows/WinUsb_GetDescriptor/GetLastError';
     const error = UsbException(
       'Could not read the WinUSB descriptor',
+      type: UsbErrorType.other,
       source: source,
       value: 122,
     );
     expect(error, isA<Exception>());
     expect(error, isNot(isA<Error>()));
+    expect(error.type, UsbErrorType.other);
     expect(error.message, 'Could not read the WinUSB descriptor');
     expect(error.value, 122);
     expect(error.source, source);
@@ -23,7 +25,7 @@ void main() {
       error.toString(),
       allOf(contains(source), contains('122'), contains(error.message)),
     );
-    expect(const UsbException('Unavailable', source: source).value, isNull);
+    expect(const UsbException('Unavailable', type: UsbErrorType.other, source: source).value, 0);
   });
 
   group('Fallbacks on platforms without a backend', () {
@@ -42,13 +44,16 @@ void main() {
     );
 
     test(
-      'permission and open placeholders do not inspect their argument',
+      'permission fallbacks and unsupported open leave the argument untouched',
       () async {
         final manager = UsbManager();
         final device = _UnusedDevice();
         expect(await manager.hasPermission(device), isFalse);
         expect(await manager.requestPermission(device), isFalse);
-        expect(await manager.openDevice(device), isNull);
+        await expectLater(
+          manager.openDevice(device),
+          throwsA(isA<UsbException>().having((error) => error.type, 'type', UsbErrorType.unsupported)),
+        );
       },
     );
 
@@ -92,7 +97,8 @@ void main() {
         try {
           await result;
           results.add('unexpected success');
-        } on StateError catch (error) {
+        } on UsbException catch (error) {
+          if (error.type != UsbErrorType.state) rethrow;
           results.add(error.message);
         }
       }
@@ -103,7 +109,8 @@ void main() {
         try {
           stream();
           results.add('unexpected stream');
-        } on StateError catch (error) {
+        } on UsbException catch (error) {
+          if (error.type != UsbErrorType.state) rethrow;
           results.add(error.message);
         }
       }

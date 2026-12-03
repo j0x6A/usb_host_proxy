@@ -10,7 +10,7 @@ control transfers, and queued requests.
 | File | Responsibility |
 | --- | --- |
 | `lib/usb_host_proxy.dart` and its `lib/src/usb_*.dart` exports | Public classes, contracts, descriptor meanings, constants and placeholders. |
-| `lib/src/android/android_usb.dart` | JNI references, original Java exceptions, completion-to-Future conversion and event streams. |
+| `lib/src/android/android_usb.dart` | JNI references, Dart error translation, completion-to-Future conversion and event streams. |
 | `lib/src/android/bindings.g.dart` | Generated Java bindings; do not edit by hand. |
 | `android/src/main/java/dev/jx6A78/usb_host_proxy/UsbHostProxy.java` | Sessions, discovery, permissions, workers and native connection lifetime. |
 | `android/src/main/java/dev/jx6A78/usb_host_proxy/UsbHostProxyPlugin.java` | Flutter Engine/Activity callbacks and intent-listener registration. |
@@ -81,7 +81,7 @@ matching reply with the expected device name and an active lifetime, the
 callback returns Android's `EXTRA_PERMISSION_GRANTED` decision.
 
 A pending request cancelled by detach resolves false. Starting another request
-with an invalidated view fails with Java's `IllegalStateException`. A decision
+with an invalidated view reports `UsbErrorType.state` in Dart. A decision
 already completed by Java keeps its result even if Dart receives it after removal.
 Use `hasPermission()` to query current access on a valid device view.
 
@@ -96,7 +96,8 @@ monitor, cancelling that attempt. All saved views of the removed device are also
 invalidated and cannot be reused after reconnection.
 A worker not yet in Android fails before opening. A worker already in Android
 closes any returned connection instead of publishing it. A cleanup failure is
-reported to the waiting caller and logged, not converted to null.
+reported to the waiting caller and logged. When Android returns null, Dart
+reports an open failure with `UsbException.value` equal to zero.
 
 Session shutdown settles callbacks immediately. An already-running open remains
 responsible for closing its late result, even after its caller receives an error.
@@ -160,8 +161,10 @@ attempt finishes.
 the length from that array and passes offset zero to Android. Bulk direction
 comes from the endpoint. Control direction comes from bit 7 of `requestType`.
 The staging array captures OUT data at submission. For IN, Dart copies back
-the positive returned count before resolving the public future. An invalid
-positive IN count beyond the slice is reported as `StateError`.
+the positive returned count before resolving the public future. Dart reports a
+negative count as `UsbException` with the original number. Zero and short counts
+pass through. A count outside the submitted IN slice violates the adapter's
+buffer invariant and raises `StateError`.
 
 `Connection.submit()` holds shared native access while Android runs. The Java
 worker retains the staging array even if session shutdown has already failed
@@ -188,7 +191,9 @@ these monitors.
 Java uses `ByteBuffer.wrap` on the same exact-sized staging `byte[]` used by the
 transfer bridge. Android may allocate and copy through a temporary direct
 buffer. Java reads `position()` after completion and retains the array for the
-result. Dart copies the positive IN prefix before delivering the wait future.
+result. Dart copies the positive IN prefix before delivering the wait future
+and reports the position as returned by the framework, including zero on a
+completion whose buffer position stayed unchanged.
 
 Dart registers a token and its destination before JNI submission. A Java
 completion carries that token and the length and bytes from that submission.
@@ -208,17 +213,18 @@ submissions, released reservations and connection shutdown notify waiters.
 admitted. An indefinite waiter calls Android's unparameterized `requestWait()`
 after admission. A positive timeout uses one monotonic budget across Java
 admission and the single native call. The remaining `long` value goes directly
-to Android, which defines its native timeout behavior. Dart receives Java's
-`TimeoutException` as a `JThrowable` and preserves the native `null` result.
-Android owns transfer queueing and the completion stream.
+to Android, which defines its native timeout behavior. Dart translates Java's
+`TimeoutException` to `UsbErrorType.timeout` and a native null to a wait error
+with `value: 0`. Android owns transfer queueing and the completion stream.
 
-Cancel returns false for an unbound request or a released handle. The plugin
+Cancel returns false for an unbound request or a released handle and otherwise
+reports Android's boolean cancellation result. The plugin
 rejects closing or reinitializing a request while its transfer is still
 pending in Java, including after successful cancellation. Closing an idle
 binding frees the old handle before a new initialization. If the session has
-ended while an idle handle is still present, request close reports Java's
-`IllegalStateException`.
-After `initialize` returns false, the plugin exposes no endpoint for that binding.
+ended while an idle handle is still present, request close reports `UsbErrorType.state`.
+When framework initialization fails, Dart reports `UsbException` and exposes no
+endpoint for that binding.
 AOSP assigns `mEndpoint` before the native call, so the Java getter can behave differently.
 [AOSP initialization](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/hardware/usb/UsbRequest.java#102)
 
@@ -249,7 +255,7 @@ ended. Saved views therefore cannot revive a disconnected device.
 
 The retained JNI references may stay until Dart GC. After Java cleanup they point
 to inert views. The device's name, equality and hash remain usable. Descriptor
-getters fail with Java's `IllegalStateException`, received as `JThrowable`.
+getters report `UsbErrorType.state` in Dart.
 `toString()` uses the framework representation while the descriptor is live
 and an unavailable summary after invalidation.
 Native connection close is owned by Java and is independent of JNI finalization.
@@ -263,8 +269,8 @@ exposed. Discovering a replacement whose attach has not yet reached Dart does
 not suppress the removal of the old view. Dart forwards Java's result without a
 name registry, validity flags or event filtering of its own.
 
-Scalar results and exceptions already completed by Java are preserved during
-callback decoding. For a non-null Open result, Dart asks `Connection.checkResult()`
+Callbacks decode the result already completed by Java. For a non-null Open
+result, Dart asks `Connection.checkResult()`
 to validate adoption in Java. A result invalidated before delivery fails without
 reviving the native connection; Java is already responsible for its cleanup.
 
@@ -280,9 +286,10 @@ the incoming callback argument is released.
 
 JNI surfaces Java exceptions as `JThrowable`. For worker failures, `_call`
 rethrows the original `Throwable` on the calling JNI thread and releases the
-callback argument after delivery. Both direct calls and worker callbacks
-therefore preserve the Java class, message, cause and stack. Callers that catch
-a `JThrowable` can release its JNI reference once they are done with it.
+callback argument after delivery. Dart translates known Java exception classes
+using JNI type checks and includes the Java class, message and stack trace with
+causes and suppressed exceptions in the diagnostics. Dart releases each JNI
+exception reference it translates. Unexpected throwables propagate as `JThrowable`.
 `Call.finish()` settles a callback once and reports whether it invoked the
 listener without a Java exception. Dart delivery is asynchronous.
 

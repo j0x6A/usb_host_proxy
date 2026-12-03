@@ -1,8 +1,8 @@
-import 'dart:async';
 import 'dart:typed_data';
 
 import 'usb_configuration.dart';
 import 'usb_endpoint.dart';
+import 'usb_exception.dart';
 import 'usb_interface.dart';
 import 'usb_request.dart';
 
@@ -12,11 +12,11 @@ import 'usb_request.dart';
 /// On Windows a logical connection opens its WinUSB functions as interfaces
 /// are claimed. It uses those handles for transfers, requests, descriptor
 /// reads, pipe operations and power policies.
-/// New implemented operations on a closed or detached connection throw Java's
-/// `IllegalStateException` as `JThrowable` on Android and [StateError] on Windows.
+/// New implemented operations on a closed or detached connection report
+/// [UsbErrorType.state].
 /// Results already completed by Java are preserved even if their
-/// Dart delivery occurs after detach. Unsupported members always fail with
-/// [UnsupportedError].
+/// Dart delivery occurs after detach. Unsupported members report
+/// [UsbErrorType.unsupported].
 ///
 /// Transfers and connection changes use the session's shared
 /// workers without FIFO ordering. Await results before submitting dependent
@@ -27,6 +27,7 @@ abstract class UsbDeviceConnection {
   // Android USB host API.
 
   /// Returns the borrowed Android file descriptor owned by this connection.
+  /// Failure to obtain a descriptor throws [UsbException].
   ///
   /// Leave closing the descriptor to the connection. Explicit close, device
   /// detach, or engine shutdown can close it before the caller uses it or calls
@@ -49,36 +50,34 @@ abstract class UsbDeviceConnection {
   /// Returns the device serial string.
   ///
   /// Android reads it on a session worker. Native null is preserved;
-  /// permission or framework failures remain errors.
+  /// permission or framework failures report [UsbException].
   Future<String?> getSerial();
 
   /// Claims [intf] before transferring on its non-control endpoints.
   /// Android decides whether the claim is allowed, including repeated calls.
-  /// [force] is forwarded unchanged, not a guarantee of success. Native booleans
-  /// and Java exceptions are preserved.
+  /// Android receives [force] unchanged. A failed claim throws [UsbException].
   /// On Windows the corresponding WinUSB function is opened as needed. Passing
-  /// `force: true` throws [UnsupportedError].
-  Future<bool> claimInterface(UsbInterface intf, {bool force = false});
+  /// `force: true` reports [UsbErrorType.unsupported].
+  Future<void> claimInterface(UsbInterface intf, {bool force = false});
 
   /// Releases this connection's interface claim according to OS access rules.
-  /// Forwarded to Android even without a previous claim. The native boolean is
-  /// returned unchanged; exceptions remain errors, never synthetic false results.
-  /// There is no local claim history or release-specific admission barrier.
+  /// Forwarded to Android even without a previous claim. A failed release
+  /// throws [UsbException].
   /// Windows cancels and drains pending I/O for the interface before release.
-  /// The last release drains and closes the function.
-  Future<bool> releaseInterface(UsbInterface intf);
+  /// The last release drains and closes the function. An absent Windows claim
+  /// reports [UsbErrorType.state].
+  Future<void> releaseInterface(UsbInterface intf);
 
   /// Selects the interface's alternate setting.
   /// Forwarded to Android without requiring a recorded claim or caching the
-  /// selected setting. Returns the native boolean and preserves exceptions.
+  /// selected setting. A failed selection throws [UsbException].
   /// Windows requires a prior successful claim of this interface number and
-  /// throws [StateError] without one.
-  Future<bool> setInterface(UsbInterface intf);
+  /// reports [UsbErrorType.state] without one.
+  Future<void> setInterface(UsbInterface intf);
 
-  /// Selects the configuration; returns whether the OS accepted selection.
+  /// Selects the configuration and throws [UsbException] on failure.
   /// Forwarded to Android independently of previous claim/release results.
-  /// Exceptions remain errors; no local interface ownership rules are applied.
-  Future<bool> setConfiguration(UsbConfiguration configuration);
+  Future<void> setConfiguration(UsbConfiguration configuration);
 
   /// Transfers a slice in the endpoint's direction. Windows supports bulk and
   /// interrupt endpoints through this method.
@@ -87,8 +86,8 @@ abstract class UsbDeviceConnection {
   /// remainder. A null [buffer] denotes a zero-length transfer at offset zero.
   /// OUT copies the slice at submission. For IN, a non-empty slice must be
   /// writable. A positive result writes only that many bytes before completion.
-  /// The result can be shorter than [length]. Zero and negative results leave
-  /// the caller's buffer untouched. Windows returns -1 on native failure.
+  /// Zero and shorter counts are valid. A failed transfer throws [UsbException].
+  /// For IN, available partial bytes are copied before reporting the failure.
   /// [timeout] is in milliseconds. On Android, zero permits an indefinite wait
   /// and can delay [close] until Android returns. On Windows, zero applies only
   /// the native pipe policy. A positive value also requests cancellation of
@@ -106,7 +105,7 @@ abstract class UsbDeviceConnection {
   /// The direction bit in [requestType] selects IN or OUT. [buffer], [offset],
   /// [length], [timeout] and the returned byte count follow [bulkTransfer].
   /// Pass null for a setup packet with no data stage.
-  /// Supplying [winUsbInterface] on Android throws [UnsupportedError].
+  /// Supplying [winUsbInterface] on Android reports [UsbErrorType.unsupported].
   /// On Windows it selects the WinUSB interface or function. Without it, the
   /// request's interface or endpoint recipient selects a claimed context.
   /// Device and other recipients use the primary handle of the sole open
@@ -127,23 +126,21 @@ abstract class UsbDeviceConnection {
   /// Waits for a completed request queued on any endpoint of this connection.
   ///
   /// [timeout] is in milliseconds. Null waits indefinitely. A timeout leaves
-  /// transfers queued. A successful result is the original request object with
-  /// its length and IN bytes updated.
+  /// transfers queued and reports [UsbErrorType.timeout]. The result is the
+  /// original request object with its completion and IN bytes updated. Read
+  /// [UsbRequest.transferredLength] to get its count or detected transfer failure.
   /// On Android, a zero timeout calls the framework once if an outstanding
   /// transfer is unreserved. A positive timeout includes waiting for a
-  /// reservation, then passes the remaining budget to Android. A null result
-  /// indicates a native wait error. A timeout throws Java's `TimeoutException`
-  /// as `JThrowable`.
-  /// On Windows, zero polls the completion queue. Expiry throws [TimeoutException].
-  /// A failed or canceled I/O completion returns its request, with a null length.
-  Future<UsbRequest?> requestWait({int? timeout});
+  /// reservation, then passes the remaining budget to Android. A native null
+  /// reports a wait failure. On Windows, zero polls the completion queue.
+  Future<UsbRequest> requestWait({int? timeout});
 
   /// Closes the connection.
   ///
   /// Android close is idempotent. Scheduling it rejects work that has not
   /// passed its final lifecycle check under shared native access.
-  /// Close wakes request waiters waiting for a reservation with Java's
-  /// `IllegalStateException` as `JThrowable` and attempts to cancel outstanding
+  /// Close wakes request waiters waiting for a reservation with [UsbErrorType.state]
+  /// and attempts to cancel outstanding
   /// requests before waiting for admitted native calls to return.
   /// A bulk or control transfer with timeout zero can
   /// still keep close pending indefinitely. Close receives available leftover
@@ -171,8 +168,7 @@ abstract class UsbDeviceConnection {
   ///
   /// This queries the claimed interface. `UsbInterface.getAlternateSetting()`
   /// describes the supplied descriptor. A WinUSB query failure throws
-  /// `UsbException`. On Android this throws
-  /// [UnsupportedError].
+  /// [UsbException]. On Android this reports [UsbErrorType.unsupported].
   Future<int> getCurrentAlternateSetting(UsbInterface intf);
 
   /// Reads the WinUSB descriptor identified by [type] and [index].
@@ -183,8 +179,8 @@ abstract class UsbDeviceConnection {
   /// for the claimed [intf]. [languageId] selects the language for string
   /// descriptors. [length] is the buffer capacity in bytes.
   ///
-  /// Returns the bytes reported by WinUSB and throws `UsbException` on native
-  /// failure. Throws [UnsupportedError] on Android.
+  /// Returns the bytes reported by WinUSB and throws [UsbException] on failure.
+  /// On Android this reports [UsbErrorType.unsupported].
   Future<Uint8List> getDescriptor(
     UsbInterface intf,
     int type,
@@ -201,16 +197,16 @@ abstract class UsbDeviceConnection {
   /// disabled. `UsbConstants.SUSPEND_DELAY` uses a little-endian unsigned
   /// 32-bit value in milliseconds.
   ///
-  /// Throws `UsbException` on native failure and [UnsupportedError] on Android.
+  /// Throws [UsbException] on failure. On Android this reports [UsbErrorType.unsupported].
   Future<Uint8List> getPowerPolicy(UsbInterface intf, int policyType);
 
   /// Sets a power policy on the WinUSB function that owns [intf].
   ///
   /// Uses the same interface selection and byte encoding as [getPowerPolicy].
   /// WinUSB receives [policyType] and [value] and determines whether to accept
-  /// them. Returns `true` on native success and `false` on native failure.
-  /// Throws [UnsupportedError] on Android.
-  Future<bool> setPowerPolicy(
+  /// them. Throws [UsbException] on failure. On Android this reports
+  /// [UsbErrorType.unsupported].
+  Future<void> setPowerPolicy(
     UsbInterface intf,
     int policyType,
     Uint8List value,
@@ -218,37 +214,37 @@ abstract class UsbDeviceConnection {
 
   // Windows USB pipe operations.
 
-  /// Clears the pipe stall and resets its data toggle; returns success.
-  /// On Android this throws [UnsupportedError].
-  Future<bool> resetPipe(UsbInterface intf, UsbEndpoint endpoint);
+  /// Clears the pipe stall and resets its data toggle.
+  /// On Android this reports [UsbErrorType.unsupported].
+  Future<void> resetPipe(UsbInterface intf, UsbEndpoint endpoint);
 
   /// Aborts all pending transfers on the interface's endpoint pipe.
-  /// On Android this throws [UnsupportedError].
-  Future<bool> abortPipe(UsbInterface intf, UsbEndpoint endpoint);
+  /// On Android this reports [UsbErrorType.unsupported].
+  Future<void> abortPipe(UsbInterface intf, UsbEndpoint endpoint);
 
-  /// Discards data cached for the interface's endpoint pipe; returns success.
-  /// On Android this throws [UnsupportedError].
-  Future<bool> flushPipe(UsbInterface intf, UsbEndpoint endpoint);
+  /// Discards data cached for the interface's endpoint pipe.
+  /// On Android this reports [UsbErrorType.unsupported].
+  Future<void> flushPipe(UsbInterface intf, UsbEndpoint endpoint);
 
-  /// Sets a WinUSB pipe policy and returns whether the OS accepted it.
+  /// Sets a WinUSB pipe policy and throws [UsbException] on failure.
   ///
   /// [intf] selects the WinUSB context. A null [endpoint] selects the default
   /// control pipe (EP0, `PipeID = 0`). A supplied endpoint uses its full
   /// address, including direction. WinUSB determines which policies apply to
-  /// the selected pipe. On Android this throws [UnsupportedError].
-  Future<bool> setPipePolicy(
+  /// the selected pipe. On Android this reports [UsbErrorType.unsupported].
+  Future<void> setPipePolicy(
     UsbInterface intf,
     UsbEndpoint? endpoint,
     int policyType,
     Uint8List value,
   );
 
-  /// Returns a WinUSB pipe policy value, or null if unavailable.
+  /// Returns a WinUSB pipe policy value and throws [UsbException] on failure.
   ///
   /// A null [endpoint] selects the default control pipe (EP0, `PipeID = 0`).
   /// See [setPipePolicy] for how [intf] and [endpoint] select the pipe.
-  /// On Android this throws [UnsupportedError].
-  Future<Uint8List?> getPipePolicy(
+  /// On Android this reports [UsbErrorType.unsupported].
+  Future<Uint8List> getPipePolicy(
     UsbInterface intf,
     UsbEndpoint? endpoint,
     int policyType,

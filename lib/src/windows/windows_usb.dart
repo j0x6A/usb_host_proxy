@@ -17,8 +17,11 @@ import '../usb_exception.dart';
 import '../usb_interface.dart';
 import '../usb_request.dart';
 
-Never unsupportedWindowsFeature() =>
-    throw UnsupportedError('Unsupported feature under Windows x64');
+Never unsupportedWindowsFeature(String operation) => throw UsbException(
+  'Unsupported feature under Windows x64',
+  type: UsbErrorType.unsupported,
+  source: '$operation/Dart/Windows',
+);
 
 /// The root-isolate adapter. C++ owns device state and all connection resources.
 final class WindowsUsb {
@@ -38,20 +41,49 @@ final class WindowsUsb {
   Future<_WindowsSession> _session(String operation) =>
       _sessionFuture ??= _bind(operation);
 
-  void _checkEngine() {
+  void _checkEngine(String operation) {
     if (RootIsolateToken.instance == null) {
-      throw StateError('USB objects must be used in the engine root isolate');
+      throw UsbException(
+        'USB objects must be used in the engine root isolate',
+        type: UsbErrorType.state,
+        source: '$operation/Dart/root isolate',
+      );
     }
     if (PlatformDispatcher.instance.engineId == null) {
-      throw StateError('No Flutter engine is attached');
+      throw UsbException(
+        'No Flutter engine is attached',
+        type: UsbErrorType.state,
+        source: '$operation/Dart/engine',
+      );
     }
   }
 
   Future<_WindowsSession> _bind(String operation) async {
-    _checkEngine();
+    _checkEngine(operation);
     final api = _WindowsApi.instance;
-    final id = await _channel.invokeMethod<int>('getSession');
-    if (id == null) throw StateError('No Windows USB session is attached');
+    final int? id;
+    try {
+      id = await _channel.invokeMethod<int>('getSession');
+    } on PlatformException catch (error, stack) {
+      if (error.code != 'usb_session') rethrow;
+      final code = error.details as int?;
+      Error.throwWithStackTrace(
+        _WindowsSession._nativeFailure(
+          operation,
+          code == null ? 'getSession/usb_session' : 'getSession/usb_session/Win32',
+          error.message ?? 'Could not create a Windows USB session',
+          value: code ?? 0,
+        ),
+        stack,
+      );
+    }
+    if (id == null) {
+      throw UsbException(
+        'No Windows USB session is attached',
+        type: UsbErrorType.state,
+        source: '$operation/Windows/getSession/null result',
+      );
+    }
     final session = _WindowsSession(
       api,
       id,
@@ -77,12 +109,12 @@ final class WindowsUsb {
   }
 
   Stream<UsbDevice> get deviceAttached {
-    _checkEngine();
+    _checkEngine('UsbManager.deviceAttached');
     return _attached.stream;
   }
 
   Stream<UsbDevice> get deviceDetached {
-    _checkEngine();
+    _checkEngine('UsbManager.deviceDetached');
     return _detached.stream;
   }
 
@@ -122,13 +154,14 @@ final class WindowsUsb {
     return null;
   }
 
-  Future<UsbDeviceConnection?> openDevice(UsbDevice device) async {
-    final session = await _session(_Operation.open.publicName);
+  Future<UsbDeviceConnection> openDevice(UsbDevice device) async {
+    final operation = _Operation.open.publicName;
+    final session = await _session(operation);
     if (device is! _WindowsDevice || !identical(device._session, session)) {
-      throw ArgumentError.value(
-        device,
-        'device',
+      throw UsbException(
         'Expected a Windows USB device from this engine',
+        type: UsbErrorType.argument,
+        source: '$operation/Dart/device',
       );
     }
     final id = session.integer(_Operation.open, device._id);
@@ -276,6 +309,8 @@ typedef _Reply = ({
   Uint8List? data,
   UsbRequest? completed,
   String? errorSource,
+  int? win32Error,
+  int? transferred,
 });
 
 final class _WindowsSession implements Finalizable {
@@ -284,7 +319,7 @@ final class _WindowsSession implements Finalizable {
   final int _id;
   final void Function(int, _WindowsDevice) _onDeviceEvent;
   final void Function() _onEnded;
-  final _pending = <int, Completer<_Reply>>{};
+  final _pending = <int, ({String operation, Completer<_Reply> completion})>{};
   final _queued = <int, _QueuedTransfer>{};
   late final RawReceivePort _port;
   int _nextRequest = 0;
@@ -321,24 +356,29 @@ final class _WindowsSession implements Finalizable {
     final kind = fields[0] as int;
     switch (kind) {
       case 0:
-        final pending = _pending.remove(fields[1] as int);
+        final pending = _pending.remove(fields[1] as int)?.completion;
         if (pending == null) return;
         try {
           final value = fields[3] as int;
           final data = fields[4] as Uint8List?;
           final token = fields[5] as int;
+          final errorSource = fields[6] as String?;
+          final win32Error = fields[7] as int?;
+          final transferred = fields[8] as int?;
           UsbRequest? completed;
           if (token != 0) {
             final transfer = _queued.remove(token);
             if (transfer == null) throw StateError('Unknown Windows USB request');
-            completed = transfer.deliver(value, data);
+            completed = transfer.deliver(value, data, errorSource, win32Error, transferred);
           }
           pending.complete((
             status: fields[2] as int,
             value: value,
             data: data,
             completed: completed,
-            errorSource: fields[6] as String?,
+            errorSource: errorSource,
+            win32Error: win32Error,
+            transferred: transferred,
           ));
         } catch (error, stack) {
           pending.completeError(error, stack);
@@ -352,7 +392,7 @@ final class _WindowsSession implements Finalizable {
       case 3:
         _ended = true;
         for (final pending in _pending.values) {
-          pending.completeError(_inactive());
+          pending.completion.completeError(_inactive(pending.operation));
         }
         _pending.clear();
         for (final transfer in _queued.values) {
@@ -371,19 +411,51 @@ final class _WindowsSession implements Finalizable {
     }
   }
 
-  static StateError _inactive() => StateError(
+  static UsbException _inactive(String operation) => UsbException(
     'USB session, device, or connection is no longer active',
+    type: UsbErrorType.state,
+    source: '$operation/Dart/session',
   );
+
+  static UsbErrorType _win32Type(int code) => switch (code) {
+    50 => UsbErrorType.unsupported, // ERROR_NOT_SUPPORTED
+    87 => UsbErrorType.argument, // ERROR_INVALID_PARAMETER
+    121 || 1460 => UsbErrorType.timeout, // ERROR_SEM_TIMEOUT, ERROR_TIMEOUT
+    _ => UsbErrorType.other,
+  };
 
   static UsbException _nativeFailure(
     String operation,
     String origin,
-    String message, [
+    String message, {
     int value = 0,
-  ]) => UsbException(
-    message.isEmpty ? 'Windows USB operation failed' : message,
-    source: '$operation/Windows/$origin',
-    value: value == 0 ? null : value,
+    UsbErrorType? type,
+  }) {
+    final errorType = type ?? switch (origin) {
+      'Connection::Resolve' => UsbErrorType.state,
+      'Connection::ResolveControl' => UsbErrorType.argument,
+      _ when origin.endsWith('/GetLastError') || origin.endsWith('/Win32') =>
+        _win32Type(value),
+      _ => UsbErrorType.other,
+    };
+    return UsbException(
+      message.isEmpty ? 'Windows USB operation failed' : message,
+      type: errorType,
+      source: '$operation/Windows/$origin',
+      value: value,
+    );
+  }
+
+  static UsbException _statusFailure(
+    String operation,
+    int status,
+    UsbErrorType type,
+    String message,
+  ) => UsbException(
+    message,
+    type: type,
+    source: '$operation/Windows/FFI/status',
+    value: status,
   );
 
   static T? _decode<T>(
@@ -395,12 +467,19 @@ final class _WindowsSession implements Finalizable {
     String Function() errorSource,
   ) => switch (status) {
     0 => decode(),
-    1 => throw _inactive(),
-    2 => throw ArgumentError(
+    1 => throw _statusFailure(
+      operation, status, UsbErrorType.state,
+      'USB session, device, or connection is no longer active',
+    ),
+    2 => throw _statusFailure(
+      operation, status, UsbErrorType.argument,
       'USB descriptor belongs to a different device or session',
     ),
-    3 => throw RangeError('USB descriptor index is out of range'),
-    4 => throw StateError(
+    3 => throw _statusFailure(
+      operation, status, UsbErrorType.range, 'USB descriptor index is out of range',
+    ),
+    4 => throw _statusFailure(
+      operation, status, UsbErrorType.state,
       'Not possible before claimInterface under Windows x64',
     ),
     _absent => null,
@@ -408,10 +487,18 @@ final class _WindowsSession implements Finalizable {
       operation,
       errorSource(),
       utf8.decode(errorData(), allowMalformed: true),
-      value,
+      value: value,
     ),
-    7 => throw ArgumentError('Invalid USB endpoint or transfer arguments'),
-    8 => throw TimeoutException('No USB request completed'),
+    7 => throw _statusFailure(
+      operation, status, UsbErrorType.argument, 'Invalid USB endpoint or transfer arguments',
+    ),
+    8 => throw _statusFailure(
+      operation, status, UsbErrorType.timeout, 'No USB request completed',
+    ),
+    9 => throw StateError(
+      '$operation/Windows/${errorSource()}: '
+      '${utf8.decode(errorData(), allowMalformed: true)}',
+    ),
     _ => throw StateError('Unexpected Windows USB status $status'),
   };
 
@@ -436,14 +523,15 @@ final class _WindowsSession implements Finalizable {
   }) async {
     const closed = (
       status: 0, value: 0, data: null, completed: null, errorSource: null,
+      win32Error: null, transferred: null,
     );
     if (_ended) {
       if (close) return closed;
-      throw _inactive();
+      throw _inactive(operation);
     }
     final request = ++_nextRequest;
     final completion = Completer<_Reply>();
-    _pending[request] = completion;
+    _pending[request] = (operation: operation, completion: completion);
     var accepted = false;
     try {
       final status = submit(request);
@@ -451,21 +539,25 @@ final class _WindowsSession implements Finalizable {
       if (accepted) return await completion.future;
       if (status == 1) {
         if (close) return closed;
-        throw _inactive();
+        throw _statusFailure(
+          operation, status, UsbErrorType.state,
+          'USB session, device, or connection is no longer active',
+        );
       }
       if (status < 0) {
         throw _nativeFailure(
           operation,
           'TrySubmitThreadpoolCallback/GetLastError',
           'Could not schedule a Windows USB operation',
-          -status,
+          value: -status,
         );
       }
       if (status == 6) {
         throw _nativeFailure(
           operation,
-          entryPoint,
+          '$entryPoint/status',
           'Could not submit a Windows USB operation',
+          value: status,
         );
       }
       throw StateError(
@@ -490,7 +582,7 @@ final class _WindowsSession implements Finalizable {
     final result = _api.call(_id, operation.code, subject, a, b, c, d);
     if (result == nullptr) {
       throw _nativeFailure(
-        name, 'usb_host_proxy_call', 'Windows USB call failed to return a result',
+        name, 'usb_host_proxy_call/null result', 'Windows USB call failed to return a result',
       );
     }
     try {
@@ -617,7 +709,7 @@ final class _WindowsSession implements Finalizable {
           if (staging == nullptr) {
             throw _nativeFailure(
               name,
-              'usb_host_proxy_allocate_buffer',
+              'usb_host_proxy_allocate_buffer/null result',
               'Could not allocate a Windows USB buffer',
             );
           }
@@ -638,7 +730,7 @@ final class _WindowsSession implements Finalizable {
         value, timeout, length, staging,
       );
     });
-    // Status.absent is a valid pipe policy result.
+    // The native pipe policy getter uses absent to report WinUSB failure.
     return _decodeReply(name, reply, () => reply) ?? reply;
   }
 }
@@ -649,9 +741,8 @@ int _ordinal(int value) => value >= 0 && value <= 0x7fffffff ? value : -1;
 String _describeUsb(String unavailable, String Function() describe) {
   try {
     return describe();
-  } catch (error) {
-    if (error is StateError || error is UsbException) return unavailable;
-    rethrow;
+  } on UsbException {
+    return unavailable;
   }
 }
 
@@ -903,40 +994,46 @@ final class _WindowsConnection implements UsbDeviceConnection {
         _Operation.connectionActive, _id, publicOperation: operation,
       ) != 0;
 
-  Future<int> _interfaceOperation(
+  Future<_Reply> _interfaceOperation(
     _Operation operation,
     UsbInterface intf,
   ) async {
     if (intf is! _WindowsInterface ||
         !identical(intf._device._session, _session)) {
-      throw ArgumentError.value(
-        intf,
-        'intf',
+      throw UsbException(
         'Expected a Windows USB interface from this engine',
+        type: UsbErrorType.argument,
+        source: '${operation.publicName}/Dart/intf',
       );
     }
-    return _session.asyncInteger(
+    final reply = await _session._callAsync(
       operation,
       _id,
+      (reply) => reply,
       related: intf._device._id,
       a: intf._configuration._index,
       b: intf._index,
     );
+    return reply!;
   }
 
-  _WindowsInterface _interface(UsbInterface intf) {
+  _WindowsInterface _interface(UsbInterface intf, String operation) {
     if (intf is! _WindowsInterface || intf._device != _device) {
-      throw ArgumentError.value(
-        intf, 'intf', 'Expected an interface from this USB device',
+      throw UsbException(
+        'Expected an interface from this USB device',
+        type: UsbErrorType.argument,
+        source: '$operation/Dart/intf',
       );
     }
     return intf;
   }
 
-  _WindowsEndpoint _endpoint(UsbEndpoint endpoint) {
+  _WindowsEndpoint _endpoint(UsbEndpoint endpoint, String operation) {
     if (endpoint is! _WindowsEndpoint || endpoint._interface._device != _device) {
-      throw ArgumentError.value(
-        endpoint, 'endpoint', 'Expected an endpoint from this USB device',
+      throw UsbException(
+        'Expected an endpoint from this USB device',
+        type: UsbErrorType.argument,
+        source: '$operation/Dart/endpoint',
       );
     }
     return endpoint;
@@ -949,22 +1046,24 @@ final class _WindowsConnection implements UsbDeviceConnection {
     int policyType = 0,
     Uint8List? value,
   }) {
-    final selected = _interface(intf);
-    final pipe = endpoint == null ? null : _endpoint(endpoint);
+    final name = operation.publicName;
+    final selected = _interface(intf, name);
+    final pipe = endpoint == null ? null : _endpoint(endpoint, name);
     if (pipe != null) {
       final owner = pipe._interface;
-      final name = operation.publicName;
       if (owner._configuration._index != selected._configuration._index ||
           (owner._index != selected._index &&
               owner._int(0, name) != selected._int(0, name))) {
-        throw ArgumentError.value(
-          endpoint, 'endpoint', 'Endpoint belongs to another interface',
+        throw UsbException(
+          'Endpoint belongs to another interface',
+          type: UsbErrorType.argument,
+          source: '$name/Dart/endpoint',
         );
       }
     }
-    RangeError.checkValueInInterval(policyType, 0, 0xffffffff, 'policyType');
+    checkUsbRange(policyType, 0, 0xffffffff, 'policyType', name);
     final length = value?.length ?? 0;
-    RangeError.checkValueInInterval(length, 0, 0xffffffff, 'value length');
+    checkUsbRange(length, 0, 0xffffffff, 'value length', name);
     return _session.io(
       operation, _id,
       intf: pipe?._interface ?? selected,
@@ -976,17 +1075,36 @@ final class _WindowsConnection implements UsbDeviceConnection {
   }
 
   @override
-  Future<bool> claimInterface(UsbInterface intf, {bool force = false}) async {
-    if (force) unsupportedWindowsFeature();
-    return await _interfaceOperation(_Operation.claim, intf) != 0;
+  Future<void> claimInterface(UsbInterface intf, {bool force = false}) async {
+    const operation = _Operation.claim;
+    if (force) unsupportedWindowsFeature(operation.publicName);
+    final reply = await _interfaceOperation(operation, intf);
+    _requireSuccess(
+      operation,
+      reply,
+      reply.win32Error == null
+          ? 'Could not claim the Windows USB interface'
+          : 'Could not claim the Windows USB interface. '
+              'The source identifies the last failed Win32 probe.',
+      type: UsbErrorType.other,
+    );
   }
 
   @override
-  Future<bool> releaseInterface(UsbInterface intf) async =>
-      await _interfaceOperation(_Operation.release, intf) != 0;
+  Future<void> releaseInterface(UsbInterface intf) async {
+    const operation = _Operation.release;
+    final reply = await _interfaceOperation(operation, intf);
+    _requireSuccess(
+      operation, reply, 'This connection has no claim on the Windows USB interface',
+      type: UsbErrorType.state,
+    );
+  }
   @override
-  Future<bool> setInterface(UsbInterface intf) async =>
-      await _interfaceOperation(_Operation.setAlternate, intf) != 0;
+  Future<void> setInterface(UsbInterface intf) async {
+    const operation = _Operation.setAlternate;
+    final reply = await _interfaceOperation(operation, intf);
+    _requireSuccess(operation, reply, 'Could not set the WinUSB alternate setting');
+  }
   @override
   Future<void> close() async {
     await _session.asyncInteger(_Operation.close, _id);
@@ -998,10 +1116,11 @@ final class _WindowsConnection implements UsbDeviceConnection {
   Future<Uint8List?> getRawDescriptors() =>
       _session.asyncBytes(_Operation.raw, _id);
   @override
-  Future<int> getFileDescriptor() async => unsupportedWindowsFeature();
+  Future<int> getFileDescriptor() async =>
+      unsupportedWindowsFeature('UsbDeviceConnection.getFileDescriptor');
   @override
-  Future<bool> setConfiguration(UsbConfiguration configuration) async =>
-      unsupportedWindowsFeature();
+  Future<void> setConfiguration(UsbConfiguration configuration) async =>
+      unsupportedWindowsFeature('UsbDeviceConnection.setConfiguration');
   @override
   Future<int> bulkTransfer(
     UsbEndpoint endpoint,
@@ -1010,7 +1129,7 @@ final class _WindowsConnection implements UsbDeviceConnection {
     int? length,
     int timeout = 0,
   }) async {
-    final pipe = _endpoint(endpoint);
+    final pipe = _endpoint(endpoint, _Operation.transfer.publicName);
     return _transfer(
       _Operation.transfer, buffer, offset, length, timeout,
       input: pipe._direction(_Operation.transfer.publicName) ==
@@ -1031,14 +1150,15 @@ final class _WindowsConnection implements UsbDeviceConnection {
     int timeout = 0,
     UsbInterface? winUsbInterface,
   }) async {
-    RangeError.checkValueInInterval(requestType, 0, 0xff, 'requestType');
-    RangeError.checkValueInInterval(request, 0, 0xff, 'request');
-    RangeError.checkValueInInterval(value, 0, 0xffff, 'value');
-    RangeError.checkValueInInterval(index, 0, 0xffff, 'index');
+    final name = _Operation.control.publicName;
+    checkUsbRange(requestType, 0, 0xff, 'requestType', name);
+    checkUsbRange(request, 0, 0xff, 'request', name);
+    checkUsbRange(value, 0, 0xffff, 'value', name);
+    checkUsbRange(index, 0, 0xffff, 'index', name);
     return _transfer(
       _Operation.control, buffer, offset, length, timeout,
       input: (requestType & UsbConstants.USB_ENDPOINT_DIR_MASK) != 0,
-      intf: winUsbInterface == null ? null : _interface(winUsbInterface),
+      intf: winUsbInterface == null ? null : _interface(winUsbInterface, name),
       setup: requestType | (request << 8) | (value << 16) | (index << 32),
     );
   }
@@ -1054,11 +1174,13 @@ final class _WindowsConnection implements UsbDeviceConnection {
     int endpoint = -1,
     int setup = 0,
   }) async {
-    RangeError.checkNotNegative(timeout, 'timeout');
+    final name = operation.publicName;
+    checkUsbRange(timeout, 0, 0x7fffffffffffffff, 'timeout', name);
     final count = checkedTransferLength(
       buffer,
       offset,
       length,
+      operation: name,
       input: input,
       maximum: operation == _Operation.control ? 4096 : 0xffffffff,
     );
@@ -1072,20 +1194,32 @@ final class _WindowsConnection implements UsbDeviceConnection {
       offset: offset,
       length: count,
     );
-    if (input) _copyInput(buffer, offset, count, reply.value, reply.data);
+    if (input) {
+      _copyInput(
+        buffer, offset, count, reply.transferred ?? reply.value, reply.data,
+      );
+    }
+    if (reply.value < 0) {
+      throw _transferFailure(
+        name, reply.value, reply.transferred, reply.win32Error, reply.errorSource,
+      );
+    }
     return reply.value;
   }
   @override
-  Future<UsbRequest?> requestWait({int? timeout}) async {
-    if (timeout != null) RangeError.checkNotNegative(timeout, 'timeout');
+  Future<UsbRequest> requestWait({int? timeout}) async {
+    const operation = _Operation.requestWait;
+    if (timeout != null) {
+      checkUsbRange(timeout, 0, 0x7fffffffffffffff, 'timeout', operation.publicName);
+    }
     final reply = await _session.io(
-      _Operation.requestWait, _id, timeout: timeout ?? -1,
+      operation, _id, timeout: timeout ?? -1,
     );
-    return reply.completed;
+    return reply.completed!;
   }
   @override
-  Future<int> getCurrentAlternateSetting(UsbInterface intf) =>
-      _interfaceOperation(_Operation.getAlternate, intf);
+  Future<int> getCurrentAlternateSetting(UsbInterface intf) async =>
+      (await _interfaceOperation(_Operation.getAlternate, intf)).value;
   @override
   Future<Uint8List> getDescriptor(
     UsbInterface intf,
@@ -1094,14 +1228,16 @@ final class _WindowsConnection implements UsbDeviceConnection {
     int languageId = 0,
     required int length,
   }) async {
-    RangeError.checkValueInInterval(type, 0, 0xff, 'type');
-    RangeError.checkValueInInterval(index, 0, 0xff, 'index');
-    RangeError.checkValueInInterval(languageId, 0, 0xffff, 'languageId');
-    RangeError.checkValueInInterval(length, 0, 0xffffffff, 'length');
+    const operation = _Operation.getDescriptor;
+    final name = operation.publicName;
+    checkUsbRange(type, 0, 0xff, 'type', name);
+    checkUsbRange(index, 0, 0xff, 'index', name);
+    checkUsbRange(languageId, 0, 0xffff, 'languageId', name);
+    checkUsbRange(length, 0, 0xffffffff, 'length', name);
     final reply = await _session.io(
-      _Operation.getDescriptor,
+      operation,
       _id,
-      intf: _interface(intf),
+      intf: _interface(intf, name),
       value: index | (type << 8) | (languageId << 16),
       length: length,
     );
@@ -1109,65 +1245,132 @@ final class _WindowsConnection implements UsbDeviceConnection {
   }
   @override
   Future<Uint8List> getPowerPolicy(UsbInterface intf, int policyType) async {
-    RangeError.checkValueInInterval(policyType, 0, 0xffffffff, 'policyType');
+    const operation = _Operation.getPowerPolicy;
+    final name = operation.publicName;
+    checkUsbRange(policyType, 0, 0xffffffff, 'policyType', name);
     final reply = await _session.io(
-      _Operation.getPowerPolicy,
+      operation,
       _id,
-      intf: _interface(intf),
+      intf: _interface(intf, name),
       value: policyType,
     );
     return reply.data ?? Uint8List(0);
   }
   @override
-  Future<bool> setPowerPolicy(
+  Future<void> setPowerPolicy(
     UsbInterface intf,
     int policyType,
     Uint8List value,
   ) async {
-    RangeError.checkValueInInterval(policyType, 0, 0xffffffff, 'policyType');
+    const operation = _Operation.setPowerPolicy;
+    final name = operation.publicName;
+    checkUsbRange(policyType, 0, 0xffffffff, 'policyType', name);
     final length = value.length;
-    RangeError.checkValueInInterval(length, 0, 0xffffffff, 'value length');
+    checkUsbRange(length, 0, 0xffffffff, 'value length', name);
     final reply = await _session.io(
-      _Operation.setPowerPolicy,
+      operation,
       _id,
-      intf: _interface(intf),
+      intf: _interface(intf, name),
       value: policyType,
       source: value,
       length: length,
     );
-    return reply.value != 0;
+    _requireSuccess(operation, reply, 'Could not set the WinUSB power policy');
   }
   @override
-  Future<bool> resetPipe(UsbInterface intf, UsbEndpoint endpoint) async =>
-      (await _pipe(_Operation.resetPipe, intf, endpoint)).value != 0;
+  Future<void> resetPipe(UsbInterface intf, UsbEndpoint endpoint) async {
+    const operation = _Operation.resetPipe;
+    final reply = await _pipe(operation, intf, endpoint);
+    _requireSuccess(operation, reply, 'Could not reset the WinUSB pipe');
+  }
   @override
-  Future<bool> abortPipe(UsbInterface intf, UsbEndpoint endpoint) async =>
-      (await _pipe(_Operation.abortPipe, intf, endpoint)).value != 0;
+  Future<void> abortPipe(UsbInterface intf, UsbEndpoint endpoint) async {
+    const operation = _Operation.abortPipe;
+    final reply = await _pipe(operation, intf, endpoint);
+    _requireSuccess(operation, reply, 'Could not abort the WinUSB pipe');
+  }
   @override
-  Future<bool> flushPipe(UsbInterface intf, UsbEndpoint endpoint) async =>
-      (await _pipe(_Operation.flushPipe, intf, endpoint)).value != 0;
+  Future<void> flushPipe(UsbInterface intf, UsbEndpoint endpoint) async {
+    const operation = _Operation.flushPipe;
+    final reply = await _pipe(operation, intf, endpoint);
+    _requireSuccess(operation, reply, 'Could not flush the WinUSB pipe');
+  }
   @override
-  Future<bool> setPipePolicy(
+  Future<void> setPipePolicy(
     UsbInterface intf,
     UsbEndpoint? endpoint,
     int policyType,
     Uint8List value,
-  ) async => (await _pipe(
-    _Operation.setPipePolicy, intf, endpoint, policyType: policyType, value: value,
-  )).value != 0;
+  ) async {
+    const operation = _Operation.setPipePolicy;
+    final reply = await _pipe(operation, intf, endpoint, policyType: policyType, value: value);
+    _requireSuccess(operation, reply, 'Could not set the WinUSB pipe policy');
+  }
   @override
-  Future<Uint8List?> getPipePolicy(
+  Future<Uint8List> getPipePolicy(
     UsbInterface intf,
     UsbEndpoint? endpoint,
     int policyType,
   ) async {
-    final reply = await _pipe(
-      _Operation.getPipePolicy, intf, endpoint, policyType: policyType,
-    );
-    return reply.status == _WindowsSession._absent
-        ? null
-        : reply.data ?? Uint8List(0);
+    const operation = _Operation.getPipePolicy;
+    final reply = await _pipe(operation, intf, endpoint, policyType: policyType);
+    if (reply.status == _WindowsSession._absent) {
+      throw _WindowsSession._nativeFailure(
+        operation.publicName,
+        reply.errorSource ?? 'null result',
+        'Could not read the WinUSB pipe policy',
+        value: reply.win32Error ?? 0,
+      );
+    }
+    return reply.data ?? Uint8List(0);
   }
+}
+
+void _requireSuccess(
+  _Operation operation,
+  _Reply reply,
+  String message, {
+  UsbErrorType? type,
+}) {
+  if (reply.value != 0) return;
+  if (reply.win32Error case final code?) {
+    throw _WindowsSession._nativeFailure(
+      operation.publicName, reply.errorSource!, message, value: code, type: type,
+    );
+  }
+  throw UsbException(
+    message,
+    type: type ?? UsbErrorType.other,
+    source: '${operation.publicName}/Windows/false result',
+  );
+}
+
+UsbException _transferFailure(
+  String operation,
+  int result,
+  int? transferred,
+  int? win32Error,
+  String? origin,
+) {
+  const message = 'Windows USB transfer failed';
+  if (transferred != null) {
+    final code = win32Error!;
+    return UsbException(
+      '$message (Win32 error $code)',
+      type: _WindowsSession._win32Type(code),
+      value: transferred,
+      source: '$operation/Windows/${origin!}/bytes transferred',
+    );
+  }
+  if (win32Error != null && win32Error != 0) {
+    return _WindowsSession._nativeFailure(operation, origin!, message, value: win32Error);
+  }
+  return UsbException(
+    message,
+    type: UsbErrorType.other,
+    value: result,
+    source: '$operation/Windows/${origin ?? 'transfer'}/negative result',
+  );
 }
 
 void _copyInput(
@@ -1184,9 +1387,15 @@ final class WindowsUsbRequest {
   final UsbRequest request;
   ({_WindowsConnection connection, _WindowsEndpoint endpoint, bool input})? _binding;
   _QueuedTransfer? _outstanding;
-  int? transferredLength;
+  ({int count, UsbException? failure})? _completion;
 
   WindowsUsbRequest(this.request);
+
+  int? get transferredLength {
+    final completion = _completion;
+    if (completion?.failure case final failure?) throw failure;
+    return completion?.count;
+  }
 
   UsbEndpoint? getEndpoint() {
     final binding = _binding;
@@ -1195,21 +1404,25 @@ final class WindowsUsbRequest {
         : null;
   }
 
-  Future<bool> initialize(UsbDeviceConnection connection, UsbEndpoint endpoint) async {
+  Future<void> initialize(UsbDeviceConnection connection, UsbEndpoint endpoint) async {
     const operation = 'UsbRequest.initialize';
-    _checkIdle();
+    _checkIdle(operation);
     if (connection is! _WindowsConnection) {
-      throw ArgumentError.value(
-        connection, 'connection', 'Expected a Windows USB connection',
+      throw const UsbException(
+        'Expected a Windows USB connection',
+        type: UsbErrorType.argument,
+        source: '$operation/Dart/connection',
       );
     }
-    if (!connection._isActive(operation)) throw _WindowsSession._inactive();
-    final pipe = connection._endpoint(endpoint);
+    if (!connection._isActive(operation)) throw _WindowsSession._inactive(operation);
+    final pipe = connection._endpoint(endpoint, operation);
     final type = pipe._type(operation);
     if (type != UsbConstants.USB_ENDPOINT_XFER_BULK &&
         type != UsbConstants.USB_ENDPOINT_XFER_INT) {
-      throw ArgumentError.value(
-        endpoint, 'endpoint', 'Expected a bulk or interrupt USB endpoint',
+      throw const UsbException(
+        'Expected a bulk or interrupt USB endpoint',
+        type: UsbErrorType.argument,
+        source: '$operation/Dart/endpoint',
       );
     }
     _binding = (
@@ -1217,17 +1430,24 @@ final class WindowsUsbRequest {
       endpoint: pipe,
       input: pipe._direction(operation) == UsbConstants.USB_DIR_IN,
     );
-    return true;
   }
 
-  Future<bool> queue(Uint8List? buffer, {required int offset, int? length}) async {
-    _checkIdle();
+  Future<void> queue(Uint8List? buffer, {required int offset, int? length}) async {
+    final operation = _Operation.queue.publicName;
+    _checkIdle(operation);
     final binding = _binding;
-    if (binding == null) throw StateError('USB request is uninitialized');
+    if (binding == null) {
+      throw UsbException(
+        'USB request is uninitialized',
+        type: UsbErrorType.state,
+        source: '$operation/Dart/binding',
+      );
+    }
     final count = checkedTransferLength(
       buffer,
       offset,
       length,
+      operation: operation,
       input: binding.input,
       maximum: 0xffffffff,
     );
@@ -1241,7 +1461,7 @@ final class WindowsUsbRequest {
     return submission.accepted;
   }
 
-  Future<bool> _queue(
+  Future<void> _queue(
     _QueuedTransfer submission, _WindowsEndpoint endpoint, Uint8List? source,
   ) async {
     final connection = submission.connection;
@@ -1257,7 +1477,17 @@ final class WindowsUsbRequest {
         length: submission.capacity,
         queued: submission,
       );
-      return accepted = reply.value != 0;
+      if (reply.transferred case final count?) {
+        final destination = submission.destination;
+        if (destination != null) {
+          _copyInput(destination, submission.offset, submission.capacity, count, reply.data);
+        }
+        throw _transferFailure(
+          _Operation.queue.publicName, reply.value, count, reply.win32Error, reply.errorSource,
+        );
+      }
+      _requireSuccess(_Operation.queue, reply, 'Could not queue the Windows USB request');
+      accepted = true;
     } finally {
       if (!accepted) {
         session._queued.remove(submission.token);
@@ -1270,27 +1500,42 @@ final class WindowsUsbRequest {
     final submission = _outstanding;
     if (submission == null) return false;
     try {
-      if (!await submission.accepted) return false;
+      await submission.accepted;
     } catch (_) {
       // queue() owns the submission error. There is no accepted I/O to cancel.
       return false;
     }
     if (!identical(_outstanding, submission)) return false;
     final connection = submission.connection;
+    const operation = _Operation.cancel;
     final reply = await connection._session.io(
-      _Operation.cancel, connection._id, value: submission.token,
+      operation, connection._id, value: submission.token,
     );
+    const errorNotFound = 1168;
+    final error = reply.win32Error;
+    if (error != null && error != errorNotFound) {
+      throw _WindowsSession._nativeFailure(
+        operation.publicName,
+        reply.errorSource!,
+        'Could not cancel the Windows USB request',
+        value: error,
+      );
+    }
     return reply.value != 0;
   }
 
   Future<void> close() async {
-    _checkIdle();
+    _checkIdle('UsbRequest.close');
     _binding = null;
   }
 
-  void _checkIdle() {
+  void _checkIdle(String operation) {
     if (_outstanding != null) {
-      throw StateError('Receive the queued USB request before reusing or closing it');
+      throw UsbException(
+        'Receive the queued USB request before reusing or closing it',
+        type: UsbErrorType.state,
+        source: '$operation/Dart/outstanding request',
+      );
     }
   }
 }
@@ -1302,14 +1547,26 @@ final class _QueuedTransfer {
   final Uint8List? destination;
   final int offset, capacity;
   int token = 0;
-  late final Future<bool> accepted;
+  late final Future<void> accepted;
 
   _QueuedTransfer(this.owner, this.connection, this.destination, this.offset, this.capacity);
 
-  UsbRequest deliver(int count, Uint8List? data) {
+  UsbRequest deliver(
+    int result,
+    Uint8List? data,
+    String? errorSource,
+    int? win32Error,
+    int? transferred,
+  ) {
     try {
+      final count = transferred ?? result;
       if (destination != null) _copyInput(destination, offset, capacity, count, data);
-      owner.transferredLength = count < 0 ? null : count;
+      final failure = result < 0
+          ? _transferFailure(
+              'UsbRequest.transferredLength', result, transferred, win32Error, errorSource,
+            )
+          : null;
+      owner._completion = (count: count, failure: failure);
       return owner.request;
     } finally {
       discard();

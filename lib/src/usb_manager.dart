@@ -6,6 +6,7 @@ import 'package:jni/jni.dart' show JObject;
 import 'android/android_usb.dart';
 import 'usb_device.dart';
 import 'usb_device_connection.dart';
+import 'usb_exception.dart';
 import 'windows/windows_usb.dart';
 
 // Preserve Android's public constant names.
@@ -91,12 +92,12 @@ class UsbManager {
   ///
   /// Android's result is returned for a still-valid descriptor view. Objects
   /// from another engine or implementation are rejected. The framework check runs
-  /// synchronously despite this method returning a Future. Invalidated Android
-  /// views fail with Java's `IllegalStateException` as `JThrowable`.
-  /// Windows reports access at claim time and this method throws [UnsupportedError].
+  /// synchronously despite this method returning a Future. Invalidated views
+  /// report [UsbErrorType.state]. Windows reports access at claim time and this
+  /// method reports [UsbErrorType.unsupported].
   Future<bool> hasPermission(UsbDevice device) async {
     if (Platform.isAndroid) return AndroidUsb.instance.hasPermission(device);
-    if (Platform.isWindows) unsupportedWindowsFeature();
+    if (Platform.isWindows) unsupportedWindowsFeature('UsbManager.hasPermission');
     return false;
   }
 
@@ -107,16 +108,17 @@ class UsbManager {
   /// false. Session termination completes pending requests with an error.
   /// Requests have no timeout.
   /// Another engine's device or a foreign implementation fails before native access.
-  /// Starting a new request with an invalidated device fails with Java's
-  /// `IllegalStateException` as `JThrowable`.
+  /// Starting a new request with an invalidated device reports [UsbErrorType.state].
   /// A decision already completed by Java is preserved despite delayed delivery.
   /// Use [hasPermission] to check current access.
-  /// On Windows, throws [UnsupportedError].
+  /// On Windows, reports [UsbErrorType.unsupported].
   Future<bool> requestPermission(UsbDevice device) async {
     if (Platform.isAndroid) {
       return AndroidUsb.instance.requestPermission(device);
     }
-    if (Platform.isWindows) unsupportedWindowsFeature();
+    if (Platform.isWindows) {
+      unsupportedWindowsFeature('UsbManager.requestPermission');
+    }
     return false;
   }
 
@@ -126,10 +128,9 @@ class UsbManager {
   /// delivers the decision to that intent. This future completes when the
   /// framework call returns. The caller owns the intent and its JNI
   /// reference. The plugin does not cancel the intent or receive its reply.
-  /// A different Java object fails with Java's `IllegalArgumentException`.
-  /// An invalidated device or a session ending during submission can fail the
-  /// future with Java's `IllegalStateException`. Both are delivered as `JThrowable`.
-  /// On Windows, throws [UnsupportedError].
+  /// A different Java object reports [UsbErrorType.argument]. An invalidated
+  /// device or a session ending during submission can report [UsbErrorType.state].
+  /// This operation requires Android.
   Future<void> requestPermissionWithPendingIntent(
     UsbDevice device,
     JObject pendingIntent,
@@ -140,23 +141,30 @@ class UsbManager {
         pendingIntent,
       );
     }
-    if (Platform.isWindows) unsupportedWindowsFeature();
-    throw UnsupportedError('USB permission requests require Android');
+    const operation = 'UsbManager.requestPermissionWithPendingIntent';
+    if (Platform.isWindows) unsupportedWindowsFeature(operation);
+    throw const UsbException(
+      'USB permission requests require Android',
+      type: UsbErrorType.unsupported,
+      source: '$operation/Dart',
+    );
   }
 
-  /// Opens [device], or returns null if it cannot be opened.
+  /// Opens [device], throwing [UsbException] on open failure.
   ///
-  /// Does not request permission implicitly. Android exceptions are propagated.
-  /// Opening an invalidated device view fails with Java's `IllegalStateException`
-  /// as `JThrowable` on Android and [StateError] on Windows. Passing a device
-  /// from an unsupported implementation throws [ArgumentError] in Dart.
+  /// Does not request permission implicitly. An invalidated view reports
+  /// [UsbErrorType.state]. A foreign implementation reports [UsbErrorType.argument].
   /// On Android, observed detach invalidates pending opens and closes any late
   /// native connection. Windows validates the attachment when creating an
   /// independent logical connection. Native function access starts with
   /// `claimInterface()`. Session termination fails pending opens.
-  Future<UsbDeviceConnection?> openDevice(UsbDevice device) async {
+  Future<UsbDeviceConnection> openDevice(UsbDevice device) async {
     if (Platform.isAndroid) return AndroidUsb.instance.openDevice(device);
     if (Platform.isWindows) return WindowsUsb.instance.openDevice(device);
-    return null;
+    throw const UsbException(
+      'USB device opening requires a supported platform',
+      type: UsbErrorType.unsupported,
+      source: 'UsbManager.openDevice/Dart',
+    );
   }
 }

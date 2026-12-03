@@ -10,6 +10,7 @@ import '../usb_constants.dart';
 import '../usb_device.dart';
 import '../usb_device_connection.dart';
 import '../usb_endpoint.dart';
+import '../usb_exception.dart';
 import '../usb_interface.dart';
 import '../usb_request.dart';
 import 'bindings.g.dart' as j;
@@ -20,6 +21,36 @@ import 'bindings.g.dart' as j;
 /// Consumes a temporary Java string reference and preserves native null.
 String? _string(JString? value) => value?.toDartString(releaseOriginal: true);
 
+T _jni<T>(String operation, T Function() invoke) {
+  try {
+    return invoke();
+  } on JThrowable catch (error, stack) {
+    const types = {
+      'java.lang.IndexOutOfBoundsException': UsbErrorType.range,
+      'java.nio.BufferOverflowException': UsbErrorType.range,
+      'java.lang.IllegalArgumentException': UsbErrorType.argument,
+      'java.lang.IllegalStateException': UsbErrorType.state,
+      'java.lang.UnsupportedOperationException': UsbErrorType.unsupported,
+      'java.util.concurrent.TimeoutException': UsbErrorType.timeout,
+      'java.lang.SecurityException': UsbErrorType.other,
+      'java.lang.InterruptedException': UsbErrorType.other,
+      'java.util.concurrent.RejectedExecutionException': UsbErrorType.other,
+    };
+    for (final entry in types.entries) {
+      if (JClass.forName(entry.key).use(error.isInstanceOf)) {
+        final failure = UsbException(
+          error.toString(),
+          type: entry.value,
+          source: '$operation/Android/${entry.key}',
+        );
+        error.release();
+        Error.throwWithStackTrace(failure, stack);
+      }
+    }
+    rethrow;
+  }
+}
+
 /// Adapts one Java completion listener to a Dart future.
 ///
 /// [start] submits work, while [decode] reads the callback's borrowed result.
@@ -27,6 +58,7 @@ String? _string(JString? value) => value?.toDartString(releaseOriginal: true);
 /// retain its own JNI reference, as the connection cast below does. Java keeps
 /// the listener alive until completion, so Dart releases its proxy after start.
 Future<T> _call<T>(
+  String operation,
   void Function(j.UsbHostProxy$Completion) start,
   T Function(JObject?) decode,
 ) {
@@ -46,9 +78,7 @@ Future<T> _call<T>(
       },
       failure: (error) {
         try {
-          // Throw on the JNI thread so JNIgen preserves the original Java
-          // exception type, message and stack trace, just like direct calls.
-          j.UsbHostProxy.rethrowError(error);
+          _jni(operation, () => j.UsbHostProxy.rethrowError(error));
         } catch (failure, stack) {
           if (!result.isCompleted) result.completeError(failure, stack);
         } finally {
@@ -58,7 +88,7 @@ Future<T> _call<T>(
     ),
   );
   try {
-    start(callback);
+    _jni(operation, () => start(callback));
   } catch (error, stack) {
     if (!result.isCompleted) result.completeError(error, stack);
   } finally {
@@ -73,12 +103,22 @@ Future<T> _call<T>(
 bool _boolean(JObject? value) =>
     value!.as(JBoolean.type).use((v) => v.booleanValue());
 
+void _requireSuccess(JObject? value, String operation, String message) {
+  if (!_boolean(value)) {
+    throw UsbException(
+      message,
+      type: UsbErrorType.other,
+      source: '$operation/Android/false result',
+    );
+  }
+}
+
 /// Decodes an optional callback string; [_call] releases the incoming reference.
 String? _resultString(JObject? value) =>
     value?.as(JString.type).use((v) => v.toDartString());
 
-void _checkJniInt(int value, String name) {
-  RangeError.checkValueInInterval(value, -0x80000000, 0x7fffffff, name);
+void _checkJniInt(int value, String name, String operation) {
+  checkUsbRange(value, -0x80000000, 0x7fffffff, name, operation);
 }
 
 /// Stages the exact slice in Java memory and snapshots OUT before yielding.
@@ -87,11 +127,13 @@ void _checkJniInt(int value, String name) {
   int offset,
   int? length,
   bool input,
+  String operation,
 ) {
   final count = checkedTransferLength(
     buffer,
     offset,
     length,
+    operation: operation,
     input: input,
     maximum: 0x7fffffff,
   );
@@ -125,10 +167,20 @@ final class AndroidUsb {
 
   j.UsbHostProxy$Session _bind() {
     if (RootIsolateToken.instance == null) {
-      throw StateError('USB objects must be used in the engine root isolate');
+      throw const UsbException(
+        'USB objects must be used in the engine root isolate',
+        type: UsbErrorType.state,
+        source: 'Android USB session binding/Dart/root isolate',
+      );
     }
     final engineId = PlatformDispatcher.instance.engineId;
-    if (engineId == null) throw StateError('No Flutter engine is attached');
+    if (engineId == null) {
+      throw const UsbException(
+        'No Flutter engine is attached',
+        type: UsbErrorType.state,
+        source: 'Android USB session binding/Dart/engine',
+      );
+    }
     final reference = j.UsbHostProxy.session(engineId)!;
     final listener = j.UsbHostProxy$Events.implement(
       j.$UsbHostProxy$Events(
@@ -158,8 +210,13 @@ final class AndroidUsb {
     }
   }
 
-  j.UsbHostProxy$Session get _session =>
-      _reference ?? (throw StateError('USB session has ended'));
+  j.UsbHostProxy$Session _session(String operation) =>
+      _jni(operation, () => _reference) ??
+      (throw UsbException(
+        'USB session has ended',
+        type: UsbErrorType.state,
+        source: '$operation/Dart/session',
+      ));
 
   /// Java resolves delayed delivery. Dart only manages the callback references
   /// and forwards the accepted payload to its public stream subscribers.
@@ -171,7 +228,13 @@ final class AndroidUsb {
     if (device == null) return;
     try {
       if (!stream.hasListener || stream.isClosed || _reference == null) return;
-      final accepted = _session.eventDevice(device, detached);
+      final operation = detached
+          ? 'UsbManager.deviceDetached'
+          : 'UsbManager.deviceAttached';
+      final accepted = _jni(
+        operation,
+        () => _reference!.eventDevice(device, detached),
+      );
       if (accepted != null) stream.add(_AndroidDevice(accepted));
     } catch (error, stack) {
       if (!stream.isClosed && stream.hasListener) stream.addError(error, stack);
@@ -182,18 +245,20 @@ final class AndroidUsb {
 
   Stream<UsbDevice> get deviceAttached {
     // Bind on first event access; an ended stream stays closed.
-    final _ = _reference;
+    _jni('UsbManager.deviceAttached', () => _reference);
     return _attached.stream;
   }
 
   Stream<UsbDevice> get deviceDetached {
-    final _ = _reference;
+    _jni('UsbManager.deviceDetached', () => _reference);
     return _detached.stream;
   }
 
   /// Keeps the returned Java views, releasing only the temporary JNI array.
   Future<Map<String, UsbDevice>> getDeviceList() async {
-    final array = _session.deviceList()!;
+    const operation = 'UsbManager.getDeviceList';
+    final session = _session(operation);
+    final array = _jni(operation, session.deviceList)!;
     try {
       final result = <String, UsbDevice>{};
       for (var i = 0; i < array.length; i++) {
@@ -212,24 +277,35 @@ final class AndroidUsb {
     }
   }
 
-  _AndroidDevice _device(UsbDevice device) {
+  _AndroidDevice _device(UsbDevice device, String operation) {
     if (device is! _AndroidDevice) {
-      throw ArgumentError.value(
-        device,
-        'device',
+      throw UsbException(
         'Expected an Android USB device',
+        type: UsbErrorType.argument,
+        source: '$operation/Dart/device',
       );
     }
     return device;
   }
 
-  Future<bool> hasPermission(UsbDevice device) async =>
-      _session.hasPermission(_device(device).native);
+  Future<bool> hasPermission(UsbDevice device) async {
+    const operation = 'UsbManager.hasPermission';
+    final session = _session(operation);
+    return _jni(
+      operation,
+      () => session.hasPermission(_device(device, operation).native),
+    );
+  }
 
   Future<bool> requestPermission(UsbDevice device) async {
-    final session = _session;
+    const operation = 'UsbManager.requestPermission';
+    final session = _session(operation);
     return _call(
-      (callback) => session.requestPermission(_device(device).native, callback),
+      operation,
+      (callback) => session.requestPermission(
+        _device(device, operation).native,
+        callback,
+      ),
       _boolean,
     );
   }
@@ -238,9 +314,11 @@ final class AndroidUsb {
     UsbDevice device,
     JObject pendingIntent,
   ) async {
-    final session = _session;
-    final native = _device(device).native;
+    const operation = 'UsbManager.requestPermissionWithPendingIntent';
+    final session = _session(operation);
+    final native = _device(device, operation).native;
     return _call<void>(
+      operation,
       (callback) => session.requestPermissionWithPendingIntent(
         native,
         pendingIntent,
@@ -250,21 +328,30 @@ final class AndroidUsb {
     );
   }
 
-  Future<UsbDeviceConnection?> openDevice(UsbDevice device) async {
-    final session = _session;
-    return _call((callback) => session.open(_device(device).native, callback), (
-      value,
-    ) {
-      if (value == null) return null;
-      final native = value.as(j.UsbHostProxy$Connection.type);
-      try {
-        native.checkResult();
-        return _AndroidConnection(native);
-      } catch (_) {
-        native.release();
-        rethrow;
-      }
-    });
+  Future<UsbDeviceConnection> openDevice(UsbDevice device) async {
+    const operation = 'UsbManager.openDevice';
+    final session = _session(operation);
+    return _call(
+      operation,
+      (callback) => session.open(_device(device, operation).native, callback),
+      (value) {
+        if (value == null) {
+          throw const UsbException(
+            'Android could not open the USB device',
+            type: UsbErrorType.other,
+            source: '$operation/Android/null result',
+          );
+        }
+        final native = value.as(j.UsbHostProxy$Connection.type);
+        try {
+          _jni(operation, native.checkResult);
+          return _AndroidConnection(native);
+        } catch (_) {
+          native.release();
+          rethrow;
+        }
+      },
+    );
   }
 
   int _registerRequest(
@@ -287,44 +374,55 @@ final class AndroidUsb {
     _pendingRequests.remove(token);
   }
 
-  UsbRequest? _receiveRequest(
-    JObject? value,
-  ) => value?.as(j.UsbHostProxy$RequestResult.type).use((result) {
-    final pending = _pendingRequests.remove(result.token());
-    if (pending == null) throw StateError('Unknown completed USB transfer');
-    final count = result.length;
-    if (count < 0 || count > pending.count) {
-      throw StateError(
-        'Android returned $count bytes for a ${pending.count}-byte USB transfer',
+  UsbRequest _receiveRequest(JObject? value) {
+    if (value == null) {
+      throw const UsbException(
+        'Android could not receive a USB request',
+        type: UsbErrorType.other,
+        source: 'UsbDeviceConnection.requestWait/Android/null result',
       );
     }
-    final target = pending.target;
-    if (target != null && count > 0) {
-      result.data!.use((bytes) {
-        target.setRange(
-          pending.offset,
-          pending.offset + count,
-          bytes.getRange(0, count),
+    return value.as(j.UsbHostProxy$RequestResult.type).use((result) {
+      final pending = _pendingRequests.remove(result.token());
+      if (pending == null) throw StateError('Unknown completed USB transfer');
+      final count = result.length;
+      if (count < 0 || count > pending.count) {
+        throw StateError(
+          'Android returned $count bytes for a ${pending.count}-byte USB transfer',
         );
-      });
-    }
-    // This is a delivered result, independent of the object's current binding.
-    pending.request._transferredLength = count;
-    return pending.request.request;
-  });
+      }
+      final target = pending.target;
+      if (target != null && count > 0) {
+        result.data!.use((bytes) {
+          target.setRange(
+            pending.offset,
+            pending.offset + count,
+            bytes.getRange(0, count),
+          );
+        });
+      }
+      // This is a delivered result, independent of the object's current binding.
+      pending.request._transferredLength = count;
+      return pending.request.request;
+    });
+  }
 
   Future<int> deviceId(String name) async {
     final string = name.toJString();
     try {
-      return j.UsbDevice.getDeviceId(string);
+      return _jni<int>(
+        'UsbDevice.getDeviceIdFromName',
+        () => j.UsbDevice.getDeviceId(string),
+      );
     } finally {
       string.release();
     }
   }
 
   Future<String?> deviceName(int id) async {
-    _checkJniInt(id, 'id');
-    return _string(j.UsbDevice.getDeviceName(id));
+    const operation = 'UsbDevice.getDeviceNameFromId';
+    _checkJniInt(id, 'id', operation);
+    return _string(_jni(operation, () => j.UsbDevice.getDeviceName(id)));
   }
 }
 
@@ -342,44 +440,58 @@ final class _AndroidDevice implements UsbDevice {
   String toString() => native.toString();
   @override
   UsbConfiguration getConfiguration(int index) {
-    _checkJniInt(index, 'index');
-    return _AndroidConfiguration(native.getConfiguration(index)!);
+    const operation = 'UsbDevice.getConfiguration';
+    _checkJniInt(index, 'index', operation);
+    return _AndroidConfiguration(_jni(operation, () => native.getConfiguration(index))!);
   }
   @override
-  int getConfigurationCount() => native.configurationCount;
+  int getConfigurationCount() =>
+      _jni('UsbDevice.getConfigurationCount', () => native.configurationCount);
   @override
-  int getDeviceClass() => native.deviceClass;
+  int getDeviceClass() =>
+      _jni('UsbDevice.getDeviceClass', () => native.deviceClass);
   @override
-  int getDeviceId() => native.deviceId;
+  int getDeviceId() =>
+      _jni('UsbDevice.getDeviceId', () => native.deviceId);
   @override
   String getDeviceName() => _string(native.deviceName)!;
   @override
-  int getDeviceProtocol() => native.deviceProtocol;
+  int getDeviceProtocol() =>
+      _jni('UsbDevice.getDeviceProtocol', () => native.deviceProtocol);
   @override
-  int getDeviceSubclass() => native.deviceSubclass;
+  int getDeviceSubclass() =>
+      _jni('UsbDevice.getDeviceSubclass', () => native.deviceSubclass);
   @override
   UsbInterface getInterface(int index) {
-    _checkJniInt(index, 'index');
-    return _AndroidInterface(native.getInterface(index)!);
+    const operation = 'UsbDevice.getInterface';
+    _checkJniInt(index, 'index', operation);
+    return _AndroidInterface(_jni(operation, () => native.getInterface(index))!);
   }
   @override
-  int getInterfaceCount() => native.interfaceCount;
+  int getInterfaceCount() =>
+      _jni('UsbDevice.getInterfaceCount', () => native.interfaceCount);
   @override
-  String? getManufacturerName() => _string(native.manufacturerName);
+  String? getManufacturerName() =>
+      _string(_jni('UsbDevice.getManufacturerName', () => native.manufacturerName));
   @override
-  int getProductId() => native.productId;
+  int getProductId() =>
+      _jni('UsbDevice.getProductId', () => native.productId);
   @override
-  String? getProductName() => _string(native.productName);
+  String? getProductName() =>
+      _string(_jni('UsbDevice.getProductName', () => native.productName));
   @override
-  Future<String?> getSerialNumber() => _call(native.serial, _resultString);
+  Future<String?> getSerialNumber() =>
+      _call('UsbDevice.getSerialNumber', native.serial, _resultString);
   @override
-  int getSpeed() => _unsupportedAndroidFeature();
+  int getSpeed() => _unsupportedAndroidFeature('UsbDevice.getSpeed');
   @override
-  int getVendorId() => native.vendorId;
+  int getVendorId() =>
+      _jni('UsbDevice.getVendorId', () => native.vendorId);
   @override
-  String getVersion() => _string(native.version)!;
+  String getVersion() =>
+      _string(_jni('UsbDevice.getVersion', () => native.version))!;
   @override
-  bool isWinUsbSupported() => _unsupportedAndroidFeature();
+  bool isWinUsbSupported() => _unsupportedAndroidFeature('UsbDevice.isWinUsbSupported');
 }
 
 /// Descriptor reads and validity checks are both performed by the Java view.
@@ -389,22 +501,29 @@ final class _AndroidConfiguration implements UsbConfiguration {
   @override
   String toString() => native.toString();
   @override
-  int getId() => native.id;
+  int getId() =>
+      _jni('UsbConfiguration.getId', () => native.id);
   @override
   UsbInterface getInterface(int index) {
-    _checkJniInt(index, 'index');
-    return _AndroidInterface(native.getInterface(index)!);
+    const operation = 'UsbConfiguration.getInterface';
+    _checkJniInt(index, 'index', operation);
+    return _AndroidInterface(_jni(operation, () => native.getInterface(index))!);
   }
   @override
-  int getInterfaceCount() => native.interfaceCount;
+  int getInterfaceCount() =>
+      _jni('UsbConfiguration.getInterfaceCount', () => native.interfaceCount);
   @override
-  int getMaxPower() => native.maxPower;
+  int getMaxPower() =>
+      _jni('UsbConfiguration.getMaxPower', () => native.maxPower);
   @override
-  String? getName() => _string(native.name);
+  String? getName() =>
+      _string(_jni('UsbConfiguration.getName', () => native.name));
   @override
-  bool isRemoteWakeup() => native.isRemoteWakeup;
+  bool isRemoteWakeup() =>
+      _jni('UsbConfiguration.isRemoteWakeup', () => native.isRemoteWakeup);
   @override
-  bool isSelfPowered() => native.isSelfPowered;
+  bool isSelfPowered() =>
+      _jni('UsbConfiguration.isSelfPowered', () => native.isSelfPowered);
 }
 
 final class _AndroidInterface implements UsbInterface {
@@ -413,24 +532,32 @@ final class _AndroidInterface implements UsbInterface {
   @override
   String toString() => native.toString();
   @override
-  int getAlternateSetting() => native.alternateSetting;
+  int getAlternateSetting() =>
+      _jni('UsbInterface.getAlternateSetting', () => native.alternateSetting);
   @override
   UsbEndpoint getEndpoint(int index) {
-    _checkJniInt(index, 'index');
-    return _AndroidEndpoint(native.getEndpoint(index)!);
+    const operation = 'UsbInterface.getEndpoint';
+    _checkJniInt(index, 'index', operation);
+    return _AndroidEndpoint(_jni(operation, () => native.getEndpoint(index))!);
   }
   @override
-  int getEndpointCount() => native.endpointCount;
+  int getEndpointCount() =>
+      _jni('UsbInterface.getEndpointCount', () => native.endpointCount);
   @override
-  int getId() => native.id;
+  int getId() =>
+      _jni('UsbInterface.getId', () => native.id);
   @override
-  int getInterfaceClass() => native.interfaceClass;
+  int getInterfaceClass() =>
+      _jni('UsbInterface.getInterfaceClass', () => native.interfaceClass);
   @override
-  int getInterfaceProtocol() => native.interfaceProtocol;
+  int getInterfaceProtocol() =>
+      _jni('UsbInterface.getInterfaceProtocol', () => native.interfaceProtocol);
   @override
-  int getInterfaceSubclass() => native.interfaceSubclass;
+  int getInterfaceSubclass() =>
+      _jni('UsbInterface.getInterfaceSubclass', () => native.interfaceSubclass);
   @override
-  String? getName() => _string(native.name);
+  String? getName() =>
+      _string(_jni('UsbInterface.getName', () => native.name));
 }
 
 final class _AndroidEndpoint implements UsbEndpoint {
@@ -439,19 +566,26 @@ final class _AndroidEndpoint implements UsbEndpoint {
   @override
   String toString() => native.toString();
   @override
-  int getAddress() => native.address;
+  int getAddress() =>
+      _jni('UsbEndpoint.getAddress', () => native.address);
   @override
-  int getAttributes() => native.attributes;
+  int getAttributes() =>
+      _jni('UsbEndpoint.getAttributes', () => native.attributes);
   @override
-  int getDirection() => native.direction;
+  int getDirection() =>
+      _jni('UsbEndpoint.getDirection', () => native.direction);
   @override
-  int getEndpointNumber() => native.endpointNumber;
+  int getEndpointNumber() =>
+      _jni('UsbEndpoint.getEndpointNumber', () => native.endpointNumber);
   @override
-  int getInterval() => native.interval;
+  int getInterval() =>
+      _jni('UsbEndpoint.getInterval', () => native.interval);
   @override
-  int getMaxPacketSize() => native.maxPacketSize;
+  int getMaxPacketSize() =>
+      _jni('UsbEndpoint.getMaxPacketSize', () => native.maxPacketSize);
   @override
-  int getType() => native.type$1;
+  int getType() =>
+      _jni('UsbEndpoint.getType', () => native.type$1);
 }
 
 final class AndroidUsbRequest {
@@ -472,79 +606,106 @@ final class AndroidUsbRequest {
         : null;
   }
 
-  void _checkBindingStable() {
+  void _checkBindingStable(String operation) {
     if (_initializing || _closing != null) {
-      throw StateError('USB request binding is changing');
+      throw UsbException(
+        'USB request binding is changing',
+        type: UsbErrorType.state,
+        source: '$operation/Dart/binding',
+      );
     }
   }
 
-  Future<bool> initialize(
+  Future<void> initialize(
     UsbDeviceConnection connection,
     UsbEndpoint endpoint,
   ) async {
-    _checkBindingStable();
+    const operation = 'UsbRequest.initialize';
+    _checkBindingStable(operation);
     if (connection is! _AndroidConnection) {
-      throw ArgumentError.value(
-        connection,
-        'connection',
+      throw const UsbException(
         'Expected an Android USB connection',
+        type: UsbErrorType.argument,
+        source: '$operation/Dart/connection',
       );
     }
     if (endpoint is! _AndroidEndpoint) {
-      throw ArgumentError.value(
-        endpoint,
-        'endpoint',
+      throw const UsbException(
         'Expected an Android USB endpoint',
+        type: UsbErrorType.argument,
+        source: '$operation/Dart/endpoint',
       );
     }
     _initializing = true;
     try {
-      await _releaseBinding();
+      await _releaseBinding(operation);
       final native = await _call(
+        operation,
         (callback) =>
             connection.native.initializeRequest(endpoint.native, callback),
         (value) => value?.as(j.UsbHostProxy$Request.type),
       );
-      if (native == null) return false;
+      if (native == null) {
+        throw const UsbException(
+          'Android could not initialize the USB request',
+          type: UsbErrorType.other,
+          source: '$operation/Android/null result',
+        );
+      }
       _binding = (endpoint: endpoint, native: native);
-      return true;
     } finally {
       _initializing = false;
     }
   }
 
-  Future<bool> queue(
+  Future<void> queue(
     Uint8List? buffer, {
     required int offset,
     int? length,
   }) async {
-    _checkBindingStable();
+    const operation = 'UsbRequest.queue';
+    _checkBindingStable(operation);
     final native = _binding?.native;
-    if (native == null) throw StateError('USB request is uninitialized');
+    if (native == null) {
+      throw const UsbException(
+        'USB request is uninitialized',
+        type: UsbErrorType.state,
+        source: '$operation/Dart/binding',
+      );
+    }
     final input = native.input;
     final (bytes: bytes, count: count) = _prepareTransfer(
       buffer,
       offset,
       length,
       input,
+      operation,
     );
     final android = AndroidUsb.instance;
-    final Future<bool> queued;
+    final Future<void> queued;
     try {
-      queued = _call((callback) {
-        final token = android._registerRequest(
-          this,
-          input ? buffer : null,
-          offset,
-          count,
-        );
-        try {
-          native.queue(bytes, token, callback);
-        } catch (_) {
-          android._discardRequest(token);
-          rethrow;
-        }
-      }, _boolean);
+      queued = _call<void>(
+        operation,
+        (callback) {
+          final token = android._registerRequest(
+            this,
+            input ? buffer : null,
+            offset,
+            count,
+          );
+          try {
+            native.queue(bytes, token, callback);
+          } catch (_) {
+            android._discardRequest(token);
+            rethrow;
+          }
+        },
+        (value) => _requireSuccess(
+          value,
+          operation,
+          'Android could not queue the USB request',
+        ),
+      );
     } finally {
       // The worker holds the Java bytes after submission. No Dart view aliases them.
       bytes?.release();
@@ -553,23 +714,27 @@ final class AndroidUsbRequest {
   }
 
   Future<bool> cancel() async {
-    _checkBindingStable();
+    const operation = 'UsbRequest.cancel';
+    _checkBindingStable(operation);
     final native = _binding?.native;
-    return native == null ? false : _call(native.cancel, _boolean);
+    return native == null ? false : _call(operation, native.cancel, _boolean);
   }
 
   Future<void> close() async {
+    const operation = 'UsbRequest.close';
     final closing = _closing;
     if (closing != null) return closing;
-    _checkBindingStable();
+    _checkBindingStable(operation);
     if (_binding == null) return;
-    return _closing = _releaseBinding().whenComplete(() => _closing = null);
+    return _closing = _releaseBinding(operation).whenComplete(
+      () => _closing = null,
+    );
   }
 
-  Future<void> _releaseBinding() async {
+  Future<void> _releaseBinding(String operation) async {
     final binding = _binding;
     if (binding == null) return;
-    await _call(binding.native.close, (_) {});
+    await _call<void>(operation, binding.native.close, (_) {});
     _binding = null;
     binding.native.release();
   }
@@ -581,24 +746,39 @@ final class _AndroidConnection implements UsbDeviceConnection {
   final j.UsbHostProxy$Connection native;
   _AndroidConnection(this.native);
 
-  j.UsbHostProxy$Interface _interface(UsbInterface intf) {
+  j.UsbHostProxy$Interface _interface(UsbInterface intf, String operation) {
     if (intf is! _AndroidInterface) {
-      throw ArgumentError.value(
-        intf,
-        'intf',
+      throw UsbException(
         'Expected an Android USB interface',
+        type: UsbErrorType.argument,
+        source: '$operation/Dart/intf',
       );
     }
     return intf.native;
   }
 
   @override
-  Future<int> getFileDescriptor() async => native.fileDescriptor();
+  Future<int> getFileDescriptor() async {
+    const operation = 'UsbDeviceConnection.getFileDescriptor';
+    final descriptor = _jni(operation, native.fileDescriptor);
+    if (descriptor < 0) {
+      throw UsbException(
+        'Android could not provide the USB file descriptor',
+        type: descriptor == -1 ? UsbErrorType.state : UsbErrorType.other,
+        value: descriptor,
+        source: '$operation/Android/negative result',
+      );
+    }
+    return descriptor;
+  }
 
   /// The copied bytes belong to Dart; Java owns the native connection and array.
   @override
   Future<Uint8List?> getRawDescriptors() async {
-    final array = native.rawDescriptors();
+    final array = _jni(
+      'UsbDeviceConnection.getRawDescriptors',
+      native.rawDescriptors,
+    );
     if (array == null) return null;
     try {
       final bytes = array.getRange(0, array.length);
@@ -612,40 +792,77 @@ final class _AndroidConnection implements UsbDeviceConnection {
     }
   }
   @override
-  Future<String?> getSerial() => _call(native.serial, _resultString);
+  Future<String?> getSerial() =>
+      _call('UsbDeviceConnection.getSerial', native.serial, _resultString);
   @override
-  Future<bool> claimInterface(UsbInterface intf, {bool force = false}) => _call(
-    (callback) => native.claimInterface(_interface(intf), force, callback),
-    _boolean,
-  );
+  Future<void> claimInterface(UsbInterface intf, {bool force = false}) {
+    const operation = 'UsbDeviceConnection.claimInterface';
+    return _call<void>(
+      operation,
+      (callback) => native.claimInterface(_interface(intf, operation), force, callback),
+      (value) => _requireSuccess(
+        value,
+        operation,
+        'Android could not claim the USB interface',
+      ),
+    );
+  }
   @override
-  Future<bool> releaseInterface(UsbInterface intf) => _call(
-    (callback) => native.releaseInterface(_interface(intf), callback),
-    _boolean,
-  );
+  Future<void> releaseInterface(UsbInterface intf) {
+    const operation = 'UsbDeviceConnection.releaseInterface';
+    return _call<void>(
+      operation,
+      (callback) => native.releaseInterface(_interface(intf, operation), callback),
+      (value) => _requireSuccess(
+        value,
+        operation,
+        'Android could not release the USB interface',
+      ),
+    );
+  }
   @override
-  Future<bool> setInterface(UsbInterface intf) => _call(
-    (callback) => native.setInterface(_interface(intf), callback),
-    _boolean,
-  );
+  Future<void> setInterface(UsbInterface intf) {
+    const operation = 'UsbDeviceConnection.setInterface';
+    return _call<void>(
+      operation,
+      (callback) => native.setInterface(_interface(intf, operation), callback),
+      (value) => _requireSuccess(
+        value,
+        operation,
+        'Android could not set the USB interface',
+      ),
+    );
+  }
   @override
-  Future<bool> setConfiguration(UsbConfiguration configuration) =>
-      _call((callback) {
+  Future<void> setConfiguration(UsbConfiguration configuration) {
+    const operation = 'UsbDeviceConnection.setConfiguration';
+    return _call<void>(
+      operation,
+      (callback) {
         if (configuration is! _AndroidConfiguration) {
-          throw ArgumentError.value(
-            configuration,
-            'configuration',
+          throw const UsbException(
             'Expected an Android USB configuration',
+            type: UsbErrorType.argument,
+            source: '$operation/Dart/configuration',
           );
         }
         native.setConfiguration(configuration.native, callback);
-      }, _boolean);
+      },
+      (value) => _requireSuccess(
+        value,
+        operation,
+        'Android could not set the USB configuration',
+      ),
+    );
+  }
   @override
-  Future<void> close() => _call(native.close, (_) {});
+  Future<void> close() =>
+      _call<void>('UsbDeviceConnection.close', native.close, (_) {});
 
   /// The worker owns its Java array until native return, even if the session
   /// ends earlier. Only a successful IN result is copied into the Dart view.
   Future<int> _transfer(
+    String operation,
     Uint8List? buffer, {
     required int offset,
     required int? length,
@@ -657,12 +874,22 @@ final class _AndroidConnection implements UsbDeviceConnection {
       offset,
       length,
       input,
+      operation,
     );
     try {
       final transferred = await _call(
+        operation,
         (callback) => start(bytes, callback),
         (value) => value!.as(JInteger.type).use((n) => n.intValue()),
       );
+      if (transferred < 0) {
+        throw UsbException(
+          'Android USB transfer failed',
+          type: UsbErrorType.other,
+          value: transferred,
+          source: '$operation/Android/negative result',
+        );
+      }
       if (input && transferred > 0) {
         if (transferred > count) {
           throw StateError(
@@ -689,19 +916,22 @@ final class _AndroidConnection implements UsbDeviceConnection {
     int? length,
     int timeout = 0,
   }) async {
+    const operation = 'UsbDeviceConnection.bulkTransfer';
     if (endpoint is! _AndroidEndpoint) {
-      throw ArgumentError.value(
-        endpoint,
-        'endpoint',
+      throw const UsbException(
         'Expected an Android USB endpoint',
+        type: UsbErrorType.argument,
+        source: '$operation/Dart/endpoint',
       );
     }
-    _checkJniInt(timeout, 'timeout');
+    _checkJniInt(timeout, 'timeout', operation);
     return _transfer(
+      operation,
       buffer,
       offset: offset,
       length: length,
-      input: endpoint.getDirection() == UsbConstants.USB_DIR_IN,
+      input: _jni(operation, () => endpoint.native.direction) ==
+          UsbConstants.USB_DIR_IN,
       start: (bytes, callback) =>
           native.bulkTransfer(endpoint.native, bytes, timeout, callback),
     );
@@ -719,13 +949,15 @@ final class _AndroidConnection implements UsbDeviceConnection {
     int timeout = 0,
     UsbInterface? winUsbInterface,
   }) async {
-    if (winUsbInterface != null) _unsupportedAndroidFeature();
-    _checkJniInt(requestType, 'requestType');
-    _checkJniInt(request, 'request');
-    _checkJniInt(value, 'value');
-    _checkJniInt(index, 'index');
-    _checkJniInt(timeout, 'timeout');
+    const operation = 'UsbDeviceConnection.controlTransfer';
+    if (winUsbInterface != null) _unsupportedAndroidFeature(operation);
+    _checkJniInt(requestType, 'requestType', operation);
+    _checkJniInt(request, 'request', operation);
+    _checkJniInt(value, 'value', operation);
+    _checkJniInt(index, 'index', operation);
+    _checkJniInt(timeout, 'timeout', operation);
     return _transfer(
+      operation,
       buffer,
       offset: offset,
       length: length,
@@ -743,15 +975,18 @@ final class _AndroidConnection implements UsbDeviceConnection {
   }
 
   @override
-  Future<UsbRequest?> requestWait({int? timeout}) async {
+  Future<UsbRequest> requestWait({int? timeout}) async {
+    const operation = 'UsbDeviceConnection.requestWait';
     if (timeout != null && timeout < 0) {
-      throw ArgumentError.value(
-        timeout,
-        'timeout',
+      throw UsbException(
         'USB wait timeout must be non-negative',
+        type: UsbErrorType.range,
+        value: timeout,
+        source: '$operation/Dart/timeout',
       );
     }
     return _call(
+      operation,
       (callback) => native.requestWait(timeout ?? -1, callback),
       AndroidUsb.instance._receiveRequest,
     );
@@ -760,7 +995,7 @@ final class _AndroidConnection implements UsbDeviceConnection {
   // WinUSB extensions remain unsupported on Android.
   @override
   Future<int> getCurrentAlternateSetting(UsbInterface intf) async =>
-      _unsupportedAndroidFeature();
+      _unsupportedAndroidFeature('UsbDeviceConnection.getCurrentAlternateSetting');
   @override
   Future<Uint8List> getDescriptor(
     UsbInterface intf,
@@ -768,39 +1003,42 @@ final class _AndroidConnection implements UsbDeviceConnection {
     int index, {
     int languageId = 0,
     required int length,
-  }) async => _unsupportedAndroidFeature();
+  }) async => _unsupportedAndroidFeature('UsbDeviceConnection.getDescriptor');
   @override
   Future<Uint8List> getPowerPolicy(UsbInterface intf, int policyType) async =>
-      _unsupportedAndroidFeature();
+      _unsupportedAndroidFeature('UsbDeviceConnection.getPowerPolicy');
   @override
-  Future<bool> setPowerPolicy(
+  Future<void> setPowerPolicy(
     UsbInterface intf,
     int policyType,
     Uint8List value,
-  ) async => _unsupportedAndroidFeature();
+  ) async => _unsupportedAndroidFeature('UsbDeviceConnection.setPowerPolicy');
   @override
-  Future<bool> resetPipe(UsbInterface intf, UsbEndpoint endpoint) async =>
-      _unsupportedAndroidFeature();
+  Future<void> resetPipe(UsbInterface intf, UsbEndpoint endpoint) async =>
+      _unsupportedAndroidFeature('UsbDeviceConnection.resetPipe');
   @override
-  Future<bool> abortPipe(UsbInterface intf, UsbEndpoint endpoint) async =>
-      _unsupportedAndroidFeature();
+  Future<void> abortPipe(UsbInterface intf, UsbEndpoint endpoint) async =>
+      _unsupportedAndroidFeature('UsbDeviceConnection.abortPipe');
   @override
-  Future<bool> flushPipe(UsbInterface intf, UsbEndpoint endpoint) async =>
-      _unsupportedAndroidFeature();
+  Future<void> flushPipe(UsbInterface intf, UsbEndpoint endpoint) async =>
+      _unsupportedAndroidFeature('UsbDeviceConnection.flushPipe');
   @override
-  Future<bool> setPipePolicy(
+  Future<void> setPipePolicy(
     UsbInterface intf,
     UsbEndpoint? endpoint,
     int policyType,
     Uint8List value,
-  ) async => _unsupportedAndroidFeature();
+  ) async => _unsupportedAndroidFeature('UsbDeviceConnection.setPipePolicy');
   @override
-  Future<Uint8List?> getPipePolicy(
+  Future<Uint8List> getPipePolicy(
     UsbInterface intf,
     UsbEndpoint? endpoint,
     int policyType,
-  ) async => _unsupportedAndroidFeature();
+  ) async => _unsupportedAndroidFeature('UsbDeviceConnection.getPipePolicy');
 }
 
-Never _unsupportedAndroidFeature() =>
-    throw UnsupportedError('Unsupported feature under Android');
+Never _unsupportedAndroidFeature(String operation) => throw UsbException(
+  'Unsupported feature under Android',
+  type: UsbErrorType.unsupported,
+  source: '$operation/Dart/Android',
+);

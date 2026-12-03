@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -26,18 +25,18 @@ void main() {
     if (windowsFixtureEnabled) {
       final controls = WindowsUsbFixture()..usePipe();
       final device = devices[windowsFixtureDeviceName]!;
-      final opened = (await manager.openDevice(device))!;
+      final opened = await manager.openDevice(device);
       connection = opened;
       addTearDown(() => opened.close().timeout(_deadline));
       final intf = device.getInterface(0);
-      expect(await opened.claimInterface(intf).timeout(_deadline), isTrue);
+      await opened.claimInterface(intf).timeout(_deadline);
       request = UsbRequest();
-      expect(await request.initialize(opened, intf.getEndpoint(0)), isTrue);
+      await request.initialize(opened, intf.getEndpoint(0));
       controls.setReadMode(WindowsReadMode.pending);
-      expect(await request.queue(target).timeout(_deadline), isTrue);
-      await expectLater(request.close(), throwsStateError);
+      await request.queue(target).timeout(_deadline);
+      await expectLater(request.close(), _throwsUsb(UsbErrorType.state));
       final registrations = controls.waitRegistrations;
-      pendingCheck = expectLater(opened.requestWait(), throwsStateError);
+      pendingCheck = expectLater(opened.requestWait(), _throwsUsb(UsbErrorType.state));
       await controls.waitForRegistrations(registrations + 1, _deadline);
     }
 
@@ -68,9 +67,12 @@ void main() {
       );
       await request!.close();
       expect(target, [1, 2, 3]);
-      await expectLater(connection.getRawDescriptors(), throwsStateError);
+      await expectLater(connection.getRawDescriptors(), _throwsUsb(UsbErrorType.state));
       await connection.close();
       await connection.close();
     }
   }, skip: !Platform.isWindows);
 }
+
+Matcher _throwsUsb(UsbErrorType type) =>
+    throwsA(isA<UsbException>().having((error) => error.type, 'type', type));

@@ -7,6 +7,33 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:usb_host_proxy/usb_host_proxy.dart';
 import 'package:usb_host_proxy_example/main.dart';
 
+const _openRejected = UsbException(
+  'Android could not open the USB device',
+  type: UsbErrorType.other,
+  source: 'UsbManager.openDevice/Android/null result',
+);
+const _claimRejected = UsbException(
+  'Android could not claim the USB interface',
+  type: UsbErrorType.other,
+  source: 'UsbDeviceConnection.claimInterface/Android/false result',
+);
+const _releaseRejected = UsbException(
+  'Android could not release the USB interface',
+  type: UsbErrorType.other,
+  source: 'UsbDeviceConnection.releaseInterface/Android/false result',
+);
+const _unavailableFd = UsbException(
+  'Android could not provide the USB file descriptor',
+  type: UsbErrorType.state,
+  value: -1,
+  source: 'UsbDeviceConnection.getFileDescriptor/Android/negative result',
+);
+const _detachedDevice = UsbException(
+  'USB device is detached',
+  type: UsbErrorType.state,
+  source: 'FakeDevice',
+);
+
 // These tests exercise UI policy and result ownership with fake native results.
 // Controlled futures model ordering explicitly; test timeouts are not permission
 // timeouts. The screen is disposed before each fake's event controllers close.
@@ -90,7 +117,6 @@ void main() {
           'Not possible before claimInterface under Windows x64',
         );
       }
-      return true;
     };
 
     await launch(tester);
@@ -125,7 +151,7 @@ void main() {
     expect(connection.lastForce, isFalse);
     await press(tester, 'set-interface');
     expect(connection.lastInterface, same(first.interfaces[1]));
-    expect(find.text('Set Interface 0 alt 1: true'), findsOneWidget);
+    expect(find.text('Selected interface 0 alt 1'), findsOneWidget);
     await press(tester, 'release');
     manager.detached.add(FakeDevice('A')..invalidated = true);
     await tester.pumpAndSettle();
@@ -219,16 +245,16 @@ void main() {
       expect(find.text('WinUSB driver binding: Unsupported'), findsOneWidget);
       expect(find.textContaining('3 bytes: 01 02 ff'), findsOneWidget);
       await press(tester, 'set-interface');
-      expect(find.text('Set Interface 0 alt 0: true'), findsOneWidget);
+      expect(find.text('Selected interface 0 alt 0'), findsOneWidget);
       expect(connection.lastInterface, same(first.interfaces[0]));
       // Release is offered before Claim; its actual result is not inferred by UI.
       connection.releaseResult = false;
       await press(tester, 'release');
-      expect(find.text('Release interface 0: false'), findsOneWidget);
+      expect(find.text('Release failed: $_releaseRejected'), findsOneWidget);
       expect(connection.claims, 0);
       connection.claimResult = false;
       await press(tester, 'claim');
-      expect(find.text('Claim interface 0: false'), findsOneWidget);
+      expect(find.text('Claim failed: $_claimRejected'), findsOneWidget);
       expect(enabled(tester, 'claim'), isTrue);
       expect(enabled(tester, 'release'), isTrue);
       connection.claimResult = true;
@@ -253,7 +279,7 @@ void main() {
       connection.releaseResult = true;
       await press(tester, 'release');
       expect(connection.lastInterface, same(first.interfaces[1]));
-      expect(find.text('Release interface 0: true'), findsOneWidget);
+      expect(find.text('Released interface 0'), findsOneWidget);
       expect(enabled(tester, 'release'), isTrue);
       await press(tester, 'close');
       expect(connection.closes, 1);
@@ -264,14 +290,14 @@ void main() {
   );
 
   testWidgets(
-    'Native null and exceptions are visible without a fictitious connection',
+    'Open failures leave the connection closed and appear in the console',
     (tester) async {
       manager.permissions['A'] = true;
-      manager.onOpen = (_) async => null;
+      manager.onOpen = (_) async => throw _openRejected;
       await launch(tester);
       await select(tester, 'A');
       await press(tester, 'open');
-      expect(find.textContaining('Open returned null'), findsOneWidget);
+      expect(find.text('Open failed: $_openRejected'), findsOneWidget);
       expect(enabled(tester, 'close'), isFalse);
       manager.onOpen = (_) async => throw StateError('open denied');
       await press(tester, 'open');
@@ -336,7 +362,7 @@ void main() {
     'Late open is closed and new open stays blocked until cleanup finishes',
     (tester) async {
       manager.permissions['A'] = true;
-      final opened = Completer<UsbDeviceConnection?>();
+      final opened = Completer<UsbDeviceConnection>();
       final closed = Completer<void>();
       manager.onOpen = (_) => opened.future;
       connection.onClose = () => closed.future;
@@ -395,7 +421,7 @@ void main() {
       final replacement = FakeDevice('A');
       manager.devices['A'] = replacement;
       manager.onCheck = (device) => identical(device, first)
-          ? Future.error(StateError('USB device is detached'))
+          ? Future.error(_detachedDevice)
           : Future.value(true);
       // Java suppresses the old queued detach after exposing the newer view.
       await press(tester, 'refresh');
@@ -416,7 +442,7 @@ void main() {
         device.getDeviceId();
         return true;
       };
-      final claimed = Completer<bool>();
+      final claimed = Completer<void>();
       connection.onClaim = () => claimed.future;
       await launch(tester);
       await select(tester, 'A');
@@ -442,9 +468,9 @@ void main() {
       expect(connection.closes, 1);
       expect(deviceChoices(tester), unorderedEquals(['', 'A', 'B']));
 
-      claimed.complete(true);
+      claimed.complete();
       await tester.pumpAndSettle();
-      expect(find.text('Claim interface 0: true'), findsNothing);
+      expect(find.text('Claimed interface 0'), findsNothing);
       expect(connection.closes, 1);
     },
   );
@@ -470,7 +496,7 @@ void main() {
       expect(find.text('Connection: Open'), findsOneWidget);
       expect(connection.closes, 0);
 
-      final claimed = Completer<bool>();
+      final claimed = Completer<void>();
       connection.onClaim = () => claimed.future;
       await selectInterface(tester, 0);
       await press(tester, 'claim');
@@ -483,7 +509,7 @@ void main() {
       expect(deviceChoices(tester), unorderedEquals(['', 'A', 'B']));
       expect(find.text('No device selected'), findsOneWidget);
       expect(connection.closes, 1);
-      claimed.complete(true);
+      claimed.complete();
       await tester.pumpAndSettle();
     },
   );
@@ -539,7 +565,7 @@ void main() {
     'Detach discards late Claim results even if the same name returns before completion',
     (tester) async {
       manager.permissions['A'] = true;
-      final claimed = Completer<bool>();
+      final claimed = Completer<void>();
       connection.onClaim = () => claimed.future;
       await launch(tester);
       await select(tester, 'A');
@@ -566,11 +592,11 @@ void main() {
             .value,
         -1,
       );
-      claimed.complete(true);
+      claimed.complete();
       await tester.pumpAndSettle();
       expect(connection.closes, 1);
       expect(find.text('Connection: Closed'), findsOneWidget);
-      expect(find.text('Claim interface 0: true'), findsNothing);
+      expect(find.text('Claimed interface 0'), findsNothing);
       expect(enabled(tester, 'release'), isFalse);
     },
   );
@@ -614,7 +640,7 @@ void main() {
     tester,
   ) async {
     manager.permissions['A'] = true;
-    final opened = Completer<UsbDeviceConnection?>();
+    final opened = Completer<UsbDeviceConnection>();
     manager.onOpen = (_) => opened.future;
     await launch(tester);
     await select(tester, 'A');
@@ -722,7 +748,7 @@ void main() {
       connection.claimResult = false;
       await press(tester, 'claim');
       expect(connection.lastForce, isTrue);
-      expect(find.text('Claim interface 0: false'), findsOneWidget);
+      expect(find.text('Claim failed: $_claimRejected'), findsOneWidget);
       expect(enabled(tester, 'release'), isTrue);
       connection.claimResult = true;
       await press(tester, 'claim');
@@ -733,7 +759,7 @@ void main() {
       await press(tester, 'claim');
       connection.releaseResult = false;
       await press(tester, 'release');
-      expect(find.text('Release interface 1: false'), findsOneWidget);
+      expect(find.text('Release failed: $_releaseRejected'), findsOneWidget);
       expect(enabled(tester, 'claim'), isTrue);
       await selectInterface(tester, 1);
       expect(find.text('Interface 0: selected'), findsOneWidget);
@@ -978,7 +1004,7 @@ void main() {
       permission.complete(true);
       await tester.pumpAndSettle();
       expectStable();
-      final opened = Completer<UsbDeviceConnection?>();
+      final opened = Completer<UsbDeviceConnection>();
       manager.onOpen = (_) => opened.future;
       await press(tester, 'open');
       expect(find.text('Running: Open'), findsOneWidget);
@@ -1056,11 +1082,11 @@ void main() {
       await press(tester, 'permission');
       expect(logColor('Request Permission: granted'), const Color(0xFF45D483));
 
-      manager.onOpen = (_) async => null;
+      manager.onOpen = (_) async => throw _openRejected;
       await press(tester, 'open');
       expect(
-        logColor('Open returned null; no connection was created'),
-        const Color(0xFFF6BE55),
+        logColor('Open failed: $_openRejected'),
+        const Color(0xFFFF7070),
       );
       manager.onOpen = (_) async => connection;
       await press(tester, 'open');
@@ -1070,11 +1096,11 @@ void main() {
         logColor('Read connection: fd=42, raw=3, serial=Fixture serial'),
         const Color(0xFF45D483),
       );
-      connection.onFileDescriptor = () async => -1;
+      connection.onFileDescriptor = () async => throw _unavailableFd;
       await press(tester, 'read');
       expect(
-        logColor('Read connection: fd=-1, raw=3, serial=Fixture serial'),
-        const Color(0xFFF6BE55),
+        logColor('Read connection failed: $_unavailableFd'),
+        const Color(0xFFFF7070),
       );
       connection.onFileDescriptor = null;
       connection.onSerial = () async => throw StateError('serial unavailable');
@@ -1091,16 +1117,16 @@ void main() {
       await selectInterface(tester, 0);
       connection.claimResult = false;
       await press(tester, 'claim');
-      expect(logColor('Claim interface 0: false'), const Color(0xFFF6BE55));
+      expect(logColor('Claim failed: $_claimRejected'), const Color(0xFFFF7070));
       connection.claimResult = true;
       await press(tester, 'claim');
-      expect(logColor('Claim interface 0: true'), const Color(0xFF45D483));
+      expect(logColor('Claimed interface 0'), const Color(0xFF45D483));
       connection.releaseResult = false;
       await press(tester, 'release');
-      expect(logColor('Release interface 0: false'), const Color(0xFFF6BE55));
+      expect(logColor('Release failed: $_releaseRejected'), const Color(0xFFFF7070));
       connection.releaseResult = true;
       await press(tester, 'release');
-      expect(logColor('Release interface 0: true'), const Color(0xFF45D483));
+      expect(logColor('Released interface 0'), const Color(0xFF45D483));
 
       // Words resembling other categories do not override the explicit error category.
       connection.onClaim = () async => throw StateError('Attached: true');
@@ -1218,7 +1244,7 @@ void main() {
         .widget<ListView>(find.byKey(const Key('console')))
         .controller!;
     expect(scroll.offset, greaterThan(0));
-    final claim = Completer<bool>();
+    final claim = Completer<void>();
     connection.onClaim = () => claim.future;
     await press(tester, 'claim');
     expect(enabled(tester, 'claim'), isFalse);
@@ -1253,9 +1279,9 @@ void main() {
     expect(connection.claims, 1);
     expect(connection.releases, 0);
     expect(connection.closes, 0);
-    claim.complete(true);
+    claim.complete();
     await tester.pumpAndSettle();
-    expect(find.text('Claim interface 0: true'), findsOneWidget);
+    expect(find.text('Claimed interface 0'), findsOneWidget);
     for (var i = 0; i < 30; i++) {
       manager.attached.add(FakeDevice('after-clear-$i'));
       await tester.pumpAndSettle();
@@ -1468,7 +1494,7 @@ class FakeManager extends UsbManager {
   Future<Map<String, UsbDevice>> Function()? onScan;
   Future<bool> Function(UsbDevice)? onCheck;
   Future<bool> Function(UsbDevice)? onRequest;
-  Future<UsbDeviceConnection?> Function(UsbDevice)? onOpen;
+  Future<UsbDeviceConnection> Function(UsbDevice)? onOpen;
 
   /// Default request result; successful completion updates only its device name.
   bool requestResult = false;
@@ -1506,9 +1532,9 @@ class FakeManager extends UsbManager {
   }
 
   @override
-  Future<UsbDeviceConnection?> openDevice(UsbDevice device) {
+  Future<UsbDeviceConnection> openDevice(UsbDevice device) async {
     opens++;
-    return onOpen?.call(device) ?? Future.value(null);
+    return onOpen?.call(device) ?? (throw _openRejected);
   }
 
   /// Called only after the widget has relinquished both subscriptions.
@@ -1523,11 +1549,11 @@ class FakeManager extends UsbManager {
 class FakeConnection implements UsbDeviceConnection {
   /// Optional gates keep close/claim/read pending across selection or disposal.
   Future<void> Function()? onClose;
-  Future<bool> Function()? onClaim;
-  Future<bool> Function()? onRelease;
+  Future<void> Function()? onClaim;
+  Future<void> Function()? onRelease;
   Future<int> Function()? onFileDescriptor;
   Future<String?> Function()? onSerial;
-  Future<bool> Function()? onSetInterface;
+  Future<void> Function()? onSetInterface;
 
   /// Supplies long panel contents without invoking USB transport or JNI.
   Future<Uint8List?> Function()? onRawDescriptors;
@@ -1564,24 +1590,26 @@ class FakeConnection implements UsbDeviceConnection {
       onSerial?.call() ?? Future.value('Fixture serial');
 
   @override
-  Future<bool> claimInterface(UsbInterface intf, {bool force = false}) {
+  Future<void> claimInterface(UsbInterface intf, {bool force = false}) async {
     claims++;
     lastInterface = intf;
     lastForce = force;
-    return onClaim?.call() ?? Future.value(claimResult);
+    if (onClaim case final callback?) return callback();
+    if (!claimResult) throw _claimRejected;
   }
 
   @override
-  Future<bool> releaseInterface(UsbInterface intf) async {
+  Future<void> releaseInterface(UsbInterface intf) async {
     releases++;
     lastInterface = intf;
-    return onRelease?.call() ?? releaseResult;
+    if (onRelease case final callback?) return callback();
+    if (!releaseResult) throw _releaseRejected;
   }
 
   @override
-  Future<bool> setInterface(UsbInterface intf) async {
+  Future<void> setInterface(UsbInterface intf) async {
     lastInterface = intf;
-    return onSetInterface?.call() ?? true;
+    await onSetInterface?.call();
   }
 
   @override
@@ -1627,7 +1655,7 @@ class FakeDevice implements UsbDevice {
   String getVersion() => '1.0';
   @override
   int getDeviceId() {
-    if (invalidated) throw StateError('USB device is detached');
+    if (invalidated) throw _detachedDevice;
     return 1;
   }
 

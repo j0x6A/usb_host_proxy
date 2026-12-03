@@ -38,14 +38,13 @@ The Android backend implements the following operations.
 Descriptor getters use Android's existing descriptors. Applications can issue
 additional descriptor requests explicitly through `controlTransfer()`.
 
-- On platforms without a backend, `UsbRequest.initialize()`, `queue()` and
-  `cancel()` fail with `UnsupportedError`. `transferredLength` and
+- On platforms without a backend, `openDevice()`, `UsbRequest.initialize()`,
+  `queue()` and `cancel()` report `UsbErrorType.unsupported`. `transferredLength` and
   `getEndpoint()` return null.
   `getClientData()` returns its current Dart value, `setClientData()` does
   nothing, and `close()` does nothing.
 - Windows-only methods such as `UsbDevice.getSpeed()` and
-  `UsbDevice.isWinUsbSupported()` called on Android throw
-  `UnsupportedError('Unsupported feature under Android')`.
+  `UsbDevice.isWinUsbSupported()` report `UsbErrorType.unsupported` on Android.
 - `UsbAccessory` and Android Parcelable serialization are outside this API.
 
 ### Windows x64
@@ -70,8 +69,8 @@ exclusive access to each function. Interfaces in the same function can share
 native handles within one logical connection.
 
 Permission methods, `force: true`, file descriptors and configuration selection
-throw `UnsupportedError('Unsupported feature under Windows x64')`.
-Claim the interface before calling `setInterface()` or it throws `StateError`.
+report `UsbErrorType.unsupported` on Windows. Claim the interface before calling
+`setInterface()` to avoid a `UsbErrorType.state` failure.
 A claim also opens the WinUSB function for `getDescriptor()`,
 `getPowerPolicy()` and `setPowerPolicy()`.
 
@@ -101,7 +100,8 @@ Additional Dart isolates are not supported.
 
 On Android, the public Dart classes call the Android implementation directly.
 Android name/ID conversion does not start a USB management session.
-Platforms without a backend retain the documented fallback values.
+On platforms without a backend, discovery and the event streams are empty,
+permission checks and decisions return false, and name/ID lookups report no match.
 
 ## Basic workflow
 
@@ -143,11 +143,6 @@ Future<void> readConnectionInfo(UsbManager manager, UsbDevice device) async {
   }
 
   final connection = await manager.openDevice(device);
-  if (connection == null) {
-    debugPrint('Android could not open the device.');
-    return;
-  }
-
   try {
     debugPrint('FD: ${await connection.getFileDescriptor()}');
     final descriptors = await connection.getRawDescriptors();
@@ -190,8 +185,7 @@ device implementations return false.
 Views remain valid while that device stays in Android's observed list. Detach,
 observed absence or engine shutdown permanently invalidates every saved device,
 configuration, interface and endpoint view. Java clears their references to the
-original Android descriptors. Subsequent descriptor reads throw a `JThrowable`
-carrying Java's `IllegalStateException`.
+original Android descriptors. Subsequent descriptor reads report `UsbErrorType.state`.
 The device name, equality and Android-compatible hash remain usable.
 `toString()` reports that an invalidated descriptor is unavailable.
 Technical JNI references to these inert Java views may remain until Dart GC;
@@ -201,35 +195,31 @@ revive an old object. Objects from another engine or implementation are rejected
 
 ## Error handling
 
-`UsbException` implements Dart's `Exception`. Windows uses it for native
-failures reported across FFI. `message` contains diagnostic text. `value` is the
-original numeric error code when available. `source` gives the public operation,
-backend and known origin of the failure and its code. For example,
+USB operations report known failures as `UsbException`, which implements Dart's
+`Exception`. Use `type` to distinguish `argument`, `range`, `state`,
+`unsupported`, `timeout` and `other`. `message` carries diagnostics, including
+the available Java exception details.
+
+`source` identifies the operation and the origin of `value`. A false or null
+failure without a native code uses zero. A negative native return preserves its
+value when the backend provides no separate diagnostic. Win32 and Configuration
+Manager errors carry their original codes. For example,
 `UsbDeviceConnection.getDescriptor/Windows/WinUsb_GetDescriptor/GetLastError`
-identifies a Win32 code returned by `GetLastError()`. A Configuration Manager
-code has `CM_Register_Notification/CONFIGRET` as its origin. When only the FFI
-entry point reports a failure, `source` identifies that entry point. A shared
-session bind records the public operation that started it.
+identifies a Win32 code. If a failed transfer provides a byte count, `value`
+holds the count, `source` ends in `/bytes transferred`, and `message` includes
+the available native code. Unexpected implementation errors propagate directly.
 
-Windows inactive resources and missing claims throw `StateError`. Windows wait
-expiry throws Dart's `TimeoutException`. Windows session creation via Flutter
-can throw `PlatformException` with code `usb_session` and an available Win32
-number in `details`. See the [Windows backend guide](doc/windows_backend.md).
-
-Android propagates original Java failures as `JThrowable` from `package:jni`,
-including `IllegalArgumentException`, `IllegalStateException` and Java's
-`TimeoutException`. Callers can check the Java class with `isInstanceOf` and
-release the JNI reference with `release()` when finished with a caught throwable.
-Argument and range checks performed by Dart and unsupported methods continue to
-use standard Dart errors. Results such as `false`, `null` and negative transfer
-results retain their operation-specific meanings.
+Permission checks and decisions, `isWinUsbSupported()` and `UsbRequest.cancel()`
+can return false. Optional information such as serial strings, raw descriptors
+and an unbound request's endpoint can return null. Successful transfers can
+return zero or a short count. Claim, release, setting changes, request
+initialization, queueing and WinUSB pipe commands now return `Future<void>`.
 
 ## Operation results and close
 
 A result already completed by Java is preserved even if Dart receives it after
-detach. New native access through an invalidated view fails with Java's
-`IllegalStateException`, returned as `JThrowable`.
-A non-null Open result is not adopted after invalidation; Java owns its cleanup.
+detach. New native access through an invalidated view reports `UsbErrorType.state`.
+Java validates open results before Dart adopts them and cleans up invalidated connections.
 
 Claim, Release and setting selection go directly to Android. There is no local
 claim-state machine, automatic recovery, prior-Claim requirement or check that a
@@ -241,11 +231,12 @@ Bulk and control transfers take `offset` relative to the supplied `Uint8List`
 view. Omitting `length` selects the rest of that view. A null buffer requires
 offset and length zero and can be used for a control request without a data
 stage. OUT copies the selected data at submission. IN requires a writable
-buffer for a non-empty slice and updates only the received prefix. Positive
-results can be short. Zero and negative results pass through unchanged.
+buffer for a non-empty slice and updates only the received prefix. Zero and
+short counts are valid. A failed transfer throws `UsbException` after any
+available IN bytes are copied into the slice.
 Android handles the transfer timeout and size limits. The optional
 `winUsbInterface` control-transfer argument is Windows-specific. Passing it on
-Android throws `UnsupportedError`. Windows applies WinUSB's native pipe policy
+Android reports `UsbErrorType.unsupported`. Windows applies WinUSB's native pipe policy
 and, for a positive timeout, a per-transfer cancellation deadline. See the
 [Windows transfer contracts](doc/windows_backend.md#transfers-and-requests)
 and [Android UsbDeviceConnection](https://developer.android.com/reference/android/hardware/usb/UsbDeviceConnection).
@@ -272,9 +263,10 @@ Claim the interface, then initialize one `UsbRequest` for each transfer you want
 outstanding. A successful `queue()` means the native backend accepted the transfer.
 `requestWait()` can return any completed request from that connection. It returns
 the original Dart object and updates its `transferredLength` before delivery.
-Read the length when the result returns. On Windows, a failed or canceled
-completion returns the request with a null length. The property holds the most
-recent completion delivered for that object, including after reuse.
+Read `transferredLength` when the result returns. A detected transfer failure
+throws `UsbException` from the getter after any available IN bytes have been
+copied. Android exposes the count reported by the framework. The getter is null
+until the first completion and reports the most recently delivered result after reuse.
 
 Queue slices use the same relative `offset` and optional `length` as bulk and
 control transfers. OUT snapshots the submitted slice. IN reserves a writable
@@ -292,17 +284,12 @@ try {
     final request = UsbRequest();
     final buffer = Uint8List(64);
     request.setClientData(buffer);
-    if (!await request.initialize(connection, input) ||
-        !await request.queue(buffer)) {
-      throw StateError('Could not submit the USB request');
-    }
+    await request.initialize(connection, input);
+    await request.queue(buffer);
   }
   for (var i = 0; i < 2; i++) {
     final completed = await connection.requestWait(timeout: 1000);
-    final length = completed?.transferredLength;
-    if (completed == null || length == null) {
-      throw StateError('USB request failed');
-    }
+    final length = completed.transferredLength!;
     final buffer = completed.getClientData() as Uint8List;
     received.add(Uint8List.sublistView(buffer, 0, length));
     await completed.close();
@@ -316,25 +303,26 @@ On Android, each native waiter reserves one outstanding transfer on the connecti
 `timeout: 0` call checks immediately for an unreserved transfer and, if one
 exists, makes a single nonblocking Android call. A positive timeout includes
 the wait for a reservation. Android receives the remaining time in one call and
-defines the behavior for very large values. A timeout throws a `JThrowable`
-carrying Java's `TimeoutException` and leaves outstanding transfers queued. An
-omitted timeout waits indefinitely until a completion, a native wait error
-(`null`) or connection shutdown.
+defines the behavior for very large values. A timeout reports `UsbErrorType.timeout`
+and leaves outstanding transfers queued. An omitted timeout waits indefinitely
+until a completion, a native wait error or connection shutdown.
 
 On Windows, `timeout: 0` polls the connection's completion queue. A positive
 timeout waits for results even if no transfer has yet been queued. Expiry
-throws `TimeoutException` without canceling any transfer.
+reports `UsbErrorType.timeout`, and queued transfers remain pending.
 
 `UsbRequest.cancel()` returns false for an unbound request or a released handle.
+On Android it also returns the framework's cancellation decision. On Windows
+false means there was no I/O to cancel, and other native failures throw `UsbException`.
 On an open connection, wait for `requestWait()` to return the same request
 before queueing it again, reinitializing or closing it, including after
-successful cancellation. While busy, Windows throws `StateError` and Java throws
-`IllegalStateException` on Android. Android can accept another call once the
+successful cancellation. Busy requests report `UsbErrorType.state` on reuse.
+Android can accept another call once the
 framework has received the completion, before it reaches Dart. Windows keeps the
 request busy until Dart handles the completion or discards it during connection
-cleanup. Reinitializing an idle request releases
-the previous handle first. After `initialize()` returns false, the plugin
-reports no binding through `getEndpoint()` and permits a retry.
+cleanup. Reinitializing an idle request releases the previous handle first.
+When Android declines the new binding, `initialize()` throws `UsbException`,
+`getEndpoint()` returns null and a retry is possible.
 
 Connection close, observed detach and session disposal attempt to cancel and
 receive outstanding transfers before closing their handles. No wait from the
