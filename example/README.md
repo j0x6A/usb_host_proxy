@@ -24,6 +24,11 @@ flutter run -d windows
 4. Click **Release** or **Close** to release the native resources you own.
    Attach and detach events refresh the list and appear in the log.
 
+To check hot restart manually, leave a connection open and press `R` in
+`flutter run`. The new root isolate should list devices again. Select the
+device, reopen it and claim the same interface. The old session's handles
+should no longer block the claim.
+
 Run the Windows integration tests from `example/`.
 
 ```powershell
@@ -34,8 +39,10 @@ flutter test --no-pub -d windows integration_test/usb_windows_session_test.dart
 The smoke test checks discovery even on an empty host and rejects synthetic
 device paths from the fixture DLL. The metadata case runs when
 `USB_HOST_PROXY_TEST_DEVICE` contains the exact discovery path of a known
-device with complete raw descriptors. The session test checks that replacing
-the session closes both device event streams.
+device with complete raw descriptors. The session test subscribes through
+two managers while discovery starts. It replaces the native session and
+checks that both streams end and a new manager in the old isolate cannot
+restart discovery. This simulates replacement without restarting Flutter.
 
 ### Windows FFI fixture
 
@@ -63,9 +70,12 @@ WinUSB stub verifies the complete SETUP packet and the OUT bytes. A Win32
 named pipe holds reads pending so the tests can force completion order, cancel
 requests, and check that close and detach discard pending and unreceived
 results. The fixture injects Configuration Manager callbacks to exercise both
-public device streams. The separate bind failure invocation checks the
-Configuration Manager error code. Physical notifications, WinUSB binding and
-driver I/O still require hardware.
+public device streams. With this fixture the session test also checks device
+identity across managers and retirement with a pending read. The separate
+bind failure invocation checks that discovery and both streams report the
+same Configuration Manager error and the failed session leaves the native
+registry. Physical notifications, WinUSB binding and driver I/O still
+require hardware.
 
 ## Android
 
@@ -184,9 +194,10 @@ come from an explicit message category, never from matching words in its text:
 | Exception/error | Red | `0xFFFF7070` |
 | Ordinary information | Gray | `0xFFAAAAAA` |
 
-Both USB events always use cyan. A null Open result, invalid file descriptor or
-null raw-descriptor result uses amber. A serial read error is shown in red and
-keeps the successful file descriptor and raw descriptor values visible.
+Both USB events always use cyan. Open and file descriptor errors appear in
+red. A null raw-descriptor result uses amber unless the serial read also
+fails. A serial read error appears in red and keeps the file descriptor
+and raw descriptor results visible.
 
 The console is 330 logical pixels high and scrolls independently of the page.
 Every appended message scrolls it to the end after layout, even if the user was
@@ -206,6 +217,10 @@ For variable-height rows, scrolling follows corrections to the lazy list's
 estimated extent after subsequent layouts until the current end is reached.
 
 ## Lifecycle and concurrency
+
+The screen subscribes to both device streams before the first scan. On Windows,
+the listeners and the scan share a single binding attempt. Enumeration supplies
+the initial device list because the streams do not replay previous events.
 
 The screen owns at most one published connection. Changing the selected device,
 observing its detach/absence, or disposing the screen clears its UI ownership
@@ -252,8 +267,8 @@ passed to Claim, Release and Set Interface.
   data and local operation results; they do not open devices while building.
 - `_statusLine` reserves stable status/error geometry. The raw/descriptor panels
   constrain variable data to their own scroll areas rather than growing the page.
-- `_interfaceOperation` invokes the chosen method and logs the returned boolean;
-  `_run` reports exceptions without converting them to false. Java validates
+- `_interfaceOperation` logs the interface ID after a successful claim or
+  release. `_run` reports exceptions from either operation. Java validates
   connection lifecycle and forwards descriptors without checking reference
   identity against the selected device's tree, leaving claim policy to Android.
   `_forceClaim` is only user input.
@@ -268,9 +283,10 @@ passed to Claim, Release and Set Interface.
 
 ## Tests and verification boundary
 
-Desktop Flutter tests exercise the diagnostic UI, non-Android fallbacks and
-Android's isolate checks without native USB access. Robolectric exercises the
-Java operations, including queued requests and close/detach races. See the
+Desktop Flutter tests exercise the diagnostic UI, unsupported platforms and
+both backends' root-isolate checks without native USB access. Robolectric
+covers delayed cancellation after request reuse, cleanup when an open or
+initialization callback throws, and close/detach races. See the
 [plugin coverage table](../README.md#tests-and-verification-limits) for details.
 
 Run the desktop tests and analyzer from `example/`:

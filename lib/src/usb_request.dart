@@ -89,11 +89,12 @@ class UsbRequest {
         : windows.queue(buffer, offset: offset, length: length);
   }
 
-  /// Requests cancellation of a queued operation; returns native acceptance.
+  /// Requests cancellation of a queued operation.
   ///
-  /// An unbound request or a released handle returns false. Android exposes
-  /// the framework's boolean decision. Windows returns false when no I/O
-  /// remains to cancel and throws [UsbException] for other native failures.
+  /// An unbound request or a released handle returns false. Android returns
+  /// false if the pending transfer changes before the cancellation worker
+  /// runs. Otherwise it returns the framework's decision. Windows returns
+  /// false when no I/O remains and throws [UsbException] for other failures.
   /// Use [UsbDeviceConnection.requestWait] to receive a canceled transfer,
   /// or close the connection to discard it.
   Future<bool> cancel() async =>

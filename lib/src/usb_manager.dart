@@ -16,8 +16,11 @@ import 'windows/windows_usb.dart';
 ///
 /// Android uses JNI references to the original framework objects. Windows x64
 /// uses Dart FFI with the native Windows USB APIs.
-/// Managers share an engine session; creating another manager does not create
-/// an independent device registry. Use the engine's root Dart isolate.
+///
+/// Managers in the engine's root Dart isolate share one session. On Windows,
+/// the first discovery, name/ID lookup, open or device event subscription
+/// starts binding. Creating another manager in that isolate cannot retry a
+/// failed binding or replace an ended session.
 class UsbManager {
   /// Creates a manager without enumerating or opening devices.
   UsbManager();

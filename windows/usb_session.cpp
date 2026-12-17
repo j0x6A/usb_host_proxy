@@ -860,10 +860,11 @@ struct UsbSession::Connection {
           : input ? "WinUsb_ReadPipe/GetLastError" : "WinUsb_WritePipe/GetLastError";
       auto reply = Win32Diagnostic(Number(transfer.queued ? 0 : -1), source, error);
       reply.transferred = ReportedCount(transfer);
-      const auto buffer = std::move(transfer.buffer);
+      const auto failed_transfer_buffer = std::move(transfer.buffer);
       active.erase(position);
       if (input && reply.transferred > 0) {
-        reply.data.assign(buffer.get(), buffer.get() + reply.transferred);
+        reply.data.assign(failed_transfer_buffer.get(),
+                          failed_transfer_buffer.get() + reply.transferred);
       }
       return reply;
     }

@@ -547,7 +547,7 @@ public final class UsbHostProxy {
                             if (opened == null) { call.finish(null, null); return; }
                             Connection connection = new Connection(this, device.lifetime(), opened);
                             connections.add(connection);
-                            call.finish(connection, null);
+                            if (!call.finish(connection, null)) connection.close(null);
                             return;
                         }
                     }
@@ -778,7 +778,7 @@ public final class UsbHostProxy {
         public final boolean input;
         private volatile UsbRequest request;
         // Transitions hold this monitor under shared native access, or hold exclusive native access.
-        // Close admission reads the snapshot.
+        // Close and cancel read the snapshot before dispatch.
         private volatile Transfer pending;
 
         private Request(Connection connection, UsbRequest request, boolean input) {
@@ -828,15 +828,16 @@ public final class UsbHostProxy {
         }
 
         public void cancel(Completion completion) {
+            Transfer target = pending;
             if (request == null) {
                 completion.success(false);
                 return;
             }
-            connection.submit(completion, this::cancelNative);
+            connection.submit(completion, () -> cancelNative(target));
         }
 
-        private synchronized boolean cancelNative() {
-            return request != null && request.cancel();
+        private synchronized boolean cancelNative(Transfer target) {
+            return request != null && pending == target && request.cancel();
         }
 
         private synchronized void cancelPending() {
@@ -997,8 +998,16 @@ public final class UsbHostProxy {
                             call.finish(null, error);
                             return;
                         }
-                        if (!call.finish(value, null) && value instanceof RequestResult result) {
+                        if (call.finish(value, null)) return;
+                        if (value instanceof RequestResult result) {
                             result.transfer.discard();
+                        } else if (value instanceof Request request) {
+                            // Connection close may have released the handle during callback delivery.
+                            nativeLifetime.readLock().lock();
+                            try { request.closeIdle(); }
+                            catch (Throwable error) {
+                                Log.w("UsbHostProxy", "Undelivered USB request cleanup failed", error);
+                            } finally { nativeLifetime.readLock().unlock(); }
                         }
                     });
                 } catch (Throwable error) {

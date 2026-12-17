@@ -13,10 +13,25 @@ const _deadline = Duration(seconds: 5);
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
-  testWidgets('A replaced Windows session closes both device streams', (
+  testWidgets('Managers share one binding and retirement ends it permanently', (
     _,
   ) async {
     final manager = UsbManager();
+    final other = UsbManager();
+    final attachedDone = Completer<void>();
+    final detachedDone = Completer<void>();
+    final attached = manager.deviceAttached.listen(
+      (_) {},
+      onDone: attachedDone.complete,
+    );
+    final detached = other.deviceDetached.listen(
+      (_) {},
+      onDone: detachedDone.complete,
+    );
+    addTearDown(attached.cancel);
+    addTearDown(detached.cancel);
+
+    // Both subscriptions and enumeration overlap the first native bind.
     final devices = await manager.getDeviceList();
     UsbDeviceConnection? connection;
     Future<void>? pendingCheck;
@@ -25,7 +40,10 @@ void main() {
     if (windowsFixtureEnabled) {
       final controls = WindowsUsbFixture()..usePipe();
       final device = devices[windowsFixtureDeviceName]!;
-      final opened = await manager.openDevice(device);
+      final snapshot = (await other.getDeviceList())[windowsFixtureDeviceName]!;
+      expect(snapshot, device);
+      expect(snapshot.hashCode, device.hashCode);
+      final opened = await other.openDevice(device);
       connection = opened;
       addTearDown(() => opened.close().timeout(_deadline));
       final intf = device.getInterface(0);
@@ -40,19 +58,6 @@ void main() {
       await controls.waitForRegistrations(registrations + 1, _deadline);
     }
 
-    final attachedDone = Completer<void>();
-    final detachedDone = Completer<void>();
-    final attached = manager.deviceAttached.listen(
-      (_) {},
-      onDone: attachedDone.complete,
-    );
-    final detached = manager.deviceDetached.listen(
-      (_) {},
-      onDone: detachedDone.complete,
-    );
-    addTearDown(attached.cancel);
-    addTearDown(detached.cancel);
-
     attached.pause();
     const channel = MethodChannel('usb_host_proxy/windows');
     expect(await channel.invokeMethod<int>('getSession'), isNotNull);
@@ -60,12 +65,24 @@ void main() {
     await detachedDone.future.timeout(_deadline);
     attached.resume();
     await attachedDone.future.timeout(_deadline);
+    await expectLater(
+      UsbManager().getDeviceList().timeout(_deadline),
+      _throwsUsb(UsbErrorType.state),
+    );
+    expect(await other.deviceAttached.isEmpty.timeout(_deadline), isTrue);
+    expect(await manager.deviceDetached.isEmpty.timeout(_deadline), isTrue);
     if (connection != null) {
       await pendingCheck!.timeout(
         _deadline,
         onTimeout: () => fail('The pending wait survived session replacement'),
       );
-      await request!.close();
+      final device = devices[windowsFixtureDeviceName]!;
+      expect(device.getDeviceName(), windowsFixtureDeviceName);
+      expect(device.getDeviceId, _throwsUsb(UsbErrorType.state));
+      await expectLater(other.openDevice(device), _throwsUsb(UsbErrorType.state));
+      expect(request!.getEndpoint(), isNull);
+      expect(await request.cancel(), isFalse);
+      await request.close();
       expect(target, [1, 2, 3]);
       await expectLater(connection.getRawDescriptors(), _throwsUsb(UsbErrorType.state));
       await connection.close();

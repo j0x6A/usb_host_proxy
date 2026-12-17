@@ -127,7 +127,8 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
   @override
   void initState() {
     super.initState();
-    // Subscribe before enumeration so a concurrent physical edge is not missed.
+    // On Windows both subscriptions and the scan share one binding attempt.
+    // The scan supplies the initial snapshot because events are not replayed.
     try {
       _attached = widget.manager.deviceAttached.listen(
         (device) => _deviceEvent(device, attached: true),
@@ -390,8 +391,8 @@ class _UsbDiagnosticsAppState extends State<UsbDiagnosticsApp> {
     await _checkPermission(device, version);
   });
 
-  /// Adopts a native result only for the current selection, otherwise closes it.
-  /// Every successful Open resets the interface selector to None, not its first item.
+  /// Once openDevice succeeds, the screen owns the connection even if the
+  /// selection changed during the await. Close late results immediately.
   Future<void> _open() => _run('Open', (version) async {
     final device = _device;
     if (device == null || !_canOpen) return;

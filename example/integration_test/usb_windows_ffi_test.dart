@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:jni/jni.dart' show JObject;
@@ -17,27 +18,57 @@ void main() {
 
   if (fixture &&
       Platform.environment['USB_HOST_PROXY_FFI_BIND_FAILURE'] == 'true') {
-    testWidgets('FFI bind preserves the Configuration Manager error domain', (
+    testWidgets('Failed bind releases the session and preserves the error', (
       _,
     ) async {
-      await expectLater(
-        UsbManager().getDeviceList(),
-        throwsA(
-          isA<UsbException>()
-              .having((error) => error.value, 'CONFIGRET', 0x33)
-              .having(
-                (error) => error.message,
-                'message',
-                'Could not register Windows USB hub notifications',
-              )
-              .having(
-                (error) => error.source,
-                'source',
-                'UsbManager.getDeviceList/Windows/'
-                    'CM_Register_Notification/CONFIGRET',
-              ),
-        ),
+      final controls = WindowsUsbFixture();
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const channel = MethodChannel('usb_host_proxy/windows');
+      final native = MethodChannel(
+        channel.name,
+        channel.codec,
+        messenger.delegate,
       );
+      final sessions = <int>[];
+      // Forward to the real registrar so we can observe the exact ID before bind.
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        expect(call.method, 'getSession');
+        final id = (await native.invokeMethod<int>(call.method))!;
+        sessions.add(id);
+        expect(controls.sessionRegistered(id), isTrue);
+        return id;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final failure = throwsA(
+        isA<UsbException>()
+            .having((error) => error.type, 'type', UsbErrorType.other)
+            .having((error) => error.value, 'CONFIGRET', 0x33)
+            .having(
+              (error) => error.message,
+              'message',
+              'Could not register Windows USB hub notifications',
+            )
+            .having(
+              (error) => error.source,
+              'source',
+              'UsbManager.getDeviceList/Windows/'
+                  'CM_Register_Notification/CONFIGRET',
+            ),
+      );
+      final manager = UsbManager();
+      final attached = manager.deviceAttached;
+      final detached = manager.deviceDetached;
+      expect(sessions, isEmpty);
+      await Future.wait([
+        expectLater(manager.getDeviceList(), failure),
+        expectLater(attached.first, failure),
+        expectLater(detached.first, failure),
+      ]).timeout(_deadline);
+      expect(controls.sessionRegistered(sessions.single), isFalse);
+      await expectLater(UsbManager().getDeviceList().timeout(_deadline), failure);
+      expect(sessions, hasLength(1));
     });
     return;
   }

@@ -3,6 +3,7 @@ import 'dart:isolate';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:usb_host_proxy/src/android/android_usb.dart';
+import 'package:usb_host_proxy/src/windows/windows_usb.dart';
 import 'package:usb_host_proxy/usb_host_proxy.dart';
 
 void main() {
@@ -66,24 +67,31 @@ void main() {
   }, skip: Platform.isAndroid || Platform.isWindows);
 
   test(
-    'obtaining the Android implementation does not initialise JNI or a session',
+    'backend singletons are available before JNI or Windows DLL binding',
     () {
       final android = AndroidUsb.instance;
+      final windows = WindowsUsb.instance;
       expect(identical(android, AndroidUsb.instance), isTrue);
+      expect(identical(windows, WindowsUsb.instance), isTrue);
     },
   );
 
-  test('Android management keeps root-isolate failures asynchronous', () async {
+  test('Management rejects background isolates before native binding', () async {
     final outcomes = await Isolate.run(() async {
       // Construction must succeed even here. Actual USB access still rejects
-      // a background isolate before it can create any JNI callback or reference.
+      // a background isolate before JNI callbacks or DLL lookups.
       final android = AndroidUsb.instance;
+      final windows = WindowsUsb.instance;
       final device = _UnusedDevice();
       final operations = <Future<Object?> Function()>[
         android.getDeviceList,
         () => android.hasPermission(device),
         () => android.requestPermission(device),
         () => android.openDevice(device),
+        windows.getDeviceList,
+        () => windows.openDevice(device),
+        () => windows.deviceId('unused'),
+        () => windows.deviceName(1),
       ];
       final results = <String>[];
       for (final operation in operations) {
@@ -105,6 +113,8 @@ void main() {
       for (final stream in [
         () => android.deviceAttached,
         () => android.deviceDetached,
+        () => windows.deviceAttached,
+        () => windows.deviceDetached,
       ]) {
         try {
           stream();
@@ -118,7 +128,7 @@ void main() {
     });
     expect(
       outcomes,
-      List.filled(6, 'USB objects must be used in the engine root isolate'),
+      List.filled(12, 'USB objects must be used in the engine root isolate'),
     );
   });
 }

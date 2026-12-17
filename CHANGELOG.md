@@ -1,3 +1,15 @@
+## 0.7.3
+
+- Consolidate Windows session binding, device events and pending operations in
+  `WindowsUsb`. Managers in the root isolate share one binding attempt.
+- Resolve `usb_host_proxy_end` before requesting a Windows session and call it
+  explicitly if binding fails. Keep the native finalizer active during binding
+  and for the lifetime of a successfully bound session.
+- Prevent a delayed Android `UsbRequest.cancel()` from cancelling a later
+  transfer queued on the same request.
+- On Android, schedule connection close or release an initialized request
+  when Java detects that its completion callback failed.
+
 ## 0.7.2
 
 - Clarify the meaning and origin of `UsbException.value` and the diagnostic

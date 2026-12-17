@@ -52,6 +52,8 @@ initialization/validation failures through their returned futures.
 | `Lifetime` | Immutable Android name/hash, an active flag and weak descriptor-holder registrations. | Ends before removal notification; it retains no USB descriptor after invalidation. |
 | `Configuration`, `Interface`, `Endpoint` | A Java-owned reference to the original Android descriptor, sharing the device lifetime. | Removal/session end clears the reference, even if Dart retains the view. |
 | `Connection` | One native connection; its name matches detach cleanup. | Close/detach/session end permanently blocks new native access. |
+| `Request` | One initialized Android handle registered by identity on its connection. | Idle request close, failed publication or connection cleanup releases the handle. |
+| `Transfer` | One queue attempt, its token, staging buffer and discard listener. | A wait receives the result or cleanup discards the submission. |
 | `Permission` | The device's `Lifetime`, a plugin-created `PendingIntent` and one pending `Call`. | A reply, submission error, detach or session end cancels that `PendingIntent` and settles the call. |
 | `Call` | A callback that a worker or cleanup may finish, at most once. | The callback is cleared before delivery, so late workers cannot deliver again. |
 
@@ -65,8 +67,9 @@ An observed removal ends it permanently; a later presence starts a new owner,
 even if Android reuses the same name. Equality/hashing still follow Android's
 name rules and do not authorize access through an invalidated view.
 
-Enumeration checks names from connections, permissions and pending opens as well
-as the event registry. Session disposal schedules every owned connection for
+Enumeration checks the known device names and names from tracked connections.
+Removing a name ends its lifetime and settles its pending permission requests.
+Session disposal schedules every owned connection for
 close. Removing the last device does not dispose the session, manager, workers
 or receivers. If the USB service is unavailable, enumeration returns an empty
 list and attach handling makes no device visible.
@@ -91,9 +94,9 @@ submission and settles the future when the framework call returns. Android
 delivers the decision to the caller's intent. That intent stays outside the
 plugin's permission-reply registry and cancellation.
 
-`Call.openingName` is set for a pending open. Detach clears it under the session
-monitor, cancelling that attempt. All saved views of the removed device are also
-invalidated and cannot be reused after reconnection.
+An open worker checks the original device's `Lifetime` under the session monitor
+before entering Android and again before publishing the connection. Detach
+ends that lifetime even if a replacement already has the same name.
 A worker not yet in Android fails before opening. A worker already in Android
 closes any returned connection instead of publishing it. A cleanup failure is
 reported to the waiting caller and logged. When Android returns null, Dart
@@ -217,9 +220,16 @@ to Android, which defines its native timeout behavior. Dart translates Java's
 `TimeoutException` to `UsbErrorType.timeout` and a native null to a wait error
 with `value: 0`. Android owns transfer queueing and the completion stream.
 
-Cancel returns false for an unbound request or a released handle and otherwise
-reports Android's boolean cancellation result. The plugin
-rejects closing or reinitializing a request while its transfer is still
+An unbound request or released handle returns false from `cancel()`.
+`Request.cancel()` captures the volatile `pending` transfer before dispatch.
+Under the request monitor, the worker compares that reference with the current
+one. If a wait has consumed transfer A and the caller has queued B on the
+same handle, A's delayed cancel returns false without calling Android.
+For an unchanged binding and transfer, the framework supplies the result.
+Connection shutdown uses `cancelPending()` to cancel whatever is pending
+when cleanup acquires the monitor.
+
+The plugin rejects closing or reinitializing a request while its transfer is still
 pending in Java, including after successful cancellation. Closing an idle
 binding frees the old handle before a new initialization. If the session has
 ended while an idle handle is still present, request close reports `UsbErrorType.state`.
@@ -294,8 +304,26 @@ point for operations with distinct native steps, such as validating an open
 result or closing a request before rebinding. `message` contains the Java stack
 trace with causes and suppressed exceptions. Dart releases each JNI exception
 reference it translates. Unexpected throwables propagate as `JThrowable`.
-`Call.finish()` settles a callback once and reports whether it invoked the
-listener without a Java exception. Dart delivery is asynchronous.
+`Call.finish()` clears the callback before invoking it. It returns false if
+another path already settled the call or the listener throws a
+`RuntimeException`. A successful return only confirms the Java invocation.
+The asynchronous JNI proxy provides no acknowledgement that Dart received or
+decoded the result.
+
+When `finish()` returns false, the owner cleans up the unpublished result.
+
+- `Session.open()` schedules the registered connection's normal `close(null)`.
+- For a newly initialized `Request`, the worker in `Connection.submit()`
+  reacquires the `nativeLifetime` read lock outside the session monitor and
+  calls `closeIdle()`. This removes the handle from the registry even if
+  framework close throws. If exclusive connection cleanup already released
+  the handle, the second release is harmless.
+- For a `RequestResult`, the worker discards the specific transfer so Dart can
+  release its destination without disturbing a subsequent submission.
+
+The Java tests simulate throwing callbacks and hold the cancellation worker
+until the same handle has accepted a second transfer. These cases exercise
+the Java ownership rules independently of JNI delivery.
 
 ## Engine and Activity lifecycle
 

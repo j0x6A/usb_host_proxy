@@ -1,7 +1,7 @@
 name: usb_host_proxy_example
-description: Manual Android and Windows USB Host diagnostics through the public usb_host_proxy API.
+description: USB host discovery, connection and interface diagnostics on Android and Windows x64 using usb_host_proxy.
 publish_to: none
-version: 0.7.1
+version: 0.7.3
 
 environment:
   sdk: '>=3.13.5 <4.0.0'

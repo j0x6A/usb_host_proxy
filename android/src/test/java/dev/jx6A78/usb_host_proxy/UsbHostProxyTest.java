@@ -1508,6 +1508,45 @@ public class UsbHostProxyTest {
         verify(handle).close();
     }
 
+    @Test public void delayedCancelCannotCancelTheNextTransferOnTheSameHandle() throws Exception {
+        UsbHostProxy.Connection connection = open();
+        UsbRequest handle = mock(UsbRequest.class);
+        UsbHostProxy.Request request = initializeRequest(connection, mock(UsbEndpoint.class), handle);
+        when(handle.queue(null)).thenReturn(true);
+        when(handle.cancel()).thenReturn(true);
+        when(nativeConnection.requestWait(0)).thenReturn(handle);
+        queue(request, null, 101);
+
+        LinkedBlockingQueue<Runnable> tasks = holdWorkers();
+        Result cancelled = new Result();
+        request.cancel(cancelled);
+        Runnable cancelFirst = tasks.remove();
+
+        // Receive the first transfer and reuse the binding before its cancel worker runs.
+        Result first = new Result();
+        connection.requestWait(0, first);
+        tasks.remove().run();
+        assertNull(first.error);
+        assertEquals(101L, ((UsbHostProxy.RequestResult) first.value).token());
+        Result queued = new Result();
+        request.queue(null, 102, queued);
+        tasks.remove().run();
+        assertEquals(true, queued.value);
+
+        cancelFirst.run();
+        assertNull(cancelled.error);
+        assertEquals(false, cancelled.value);
+        verify(handle, never()).cancel();
+        Result second = new Result();
+        connection.requestWait(0, second);
+        tasks.remove().run();
+        assertNull(second.error);
+        assertEquals(102L, ((UsbHostProxy.RequestResult) second.value).token());
+        connection.close(null);
+        tasks.remove().run();
+        verify(handle).close();
+    }
+
     @Test public void cancelReturnsFalseAfterTheRequestOrItsConnectionCloses() throws Exception {
         UsbHostProxy.Connection connection = open();
         UsbEndpoint endpoint = mock(UsbEndpoint.class);
@@ -2208,6 +2247,62 @@ public class UsbHostProxyTest {
         doThrow(error).doAnswer(call -> { tasks.add(call.getArgument(0)); return null; })
             .when(workers).execute(any(Runnable.class));
         return workers;
+    }
+
+    @Test public void failedOpenCallbackSchedulesCloseAndRemovesTheConnection() throws Exception {
+        LinkedBlockingQueue<Runnable> tasks = holdWorkers();
+        UsbHostProxy.Completion callback = mock(UsbHostProxy.Completion.class);
+        doThrow(new IllegalStateException("callback unavailable"))
+            .when(callback).success(any(UsbHostProxy.Connection.class));
+
+        session.open(device, callback);
+        tasks.remove().run();
+        verify(callback).success(any(UsbHostProxy.Connection.class));
+        verifyNoMoreInteractions(callback);
+        verify(nativeConnection, never()).close();
+        assertEquals(1, tasks.size());
+        tasks.remove().run();
+        verify(nativeConnection).close();
+        assertTrue(((Set<?>) getField(session, "connections")).isEmpty());
+        assertTrue(((Set<?>) getField(session, "calls")).isEmpty());
+    }
+
+    @Test public void failedInitializeCallbackReleasesOnlyTheUnpublishedRequest() throws Exception {
+        UsbHostProxy.Connection connection = open();
+        UsbEndpoint endpoint = mock(UsbEndpoint.class);
+        UsbRequest retained = mock(UsbRequest.class);
+        UsbHostProxy.Request live = initializeRequest(connection, endpoint, retained);
+        UsbRequest handle = mock(UsbRequest.class);
+        when(handle.initialize(nativeConnection, endpoint)).thenReturn(true);
+        frameworkRequests.add(handle);
+        UsbHostProxy.Completion callback = mock(UsbHostProxy.Completion.class);
+        doThrow(new IllegalStateException("callback unavailable"))
+            .when(callback).success(any(UsbHostProxy.Request.class));
+        ReentrantReadWriteLock lifetime = getField(connection, "nativeLifetime");
+        AtomicBoolean protectedClose = new AtomicBoolean();
+        doAnswer(call -> {
+            protectedClose.set(lifetime.getReadHoldCount() > 0 && !Thread.holdsLock(session));
+            return null;
+        }).when(handle).close();
+
+        LinkedBlockingQueue<Runnable> tasks = holdWorkers();
+        connection.initializeRequest(endpointView(endpoint), callback);
+        tasks.remove().run();
+        verify(callback).success(any(UsbHostProxy.Request.class));
+        verifyNoMoreInteractions(callback);
+        verify(handle).close();
+        assertTrue(protectedClose.get());
+        Map<UsbRequest, UsbHostProxy.Request> requests = getField(connection, "requests");
+        assertEquals(1, requests.size());
+        assertSame(live, requests.get(retained));
+        assertTrue(live.isOpen());
+        verify(nativeConnection, never()).close();
+
+        connection.close(null);
+        tasks.remove().run();
+        verify(handle, times(1)).close();
+        verify(retained).close();
+        assertTrue(requests.isEmpty());
     }
 
     @Test public void rejectedOpenSettlesItsCallWithoutCallingAndroid() throws Exception {

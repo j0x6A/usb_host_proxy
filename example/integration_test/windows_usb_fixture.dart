@@ -17,6 +17,24 @@ enum WindowsPipeOperation { reset, abort, flush }
 final class WindowsUsbFixture {
   final _library = DynamicLibrary.open('usb_host_proxy_plugin.dll');
 
+  late final _submit = _library
+      .lookupFunction<
+        Int64 Function(Uint64, Int64, Int32, Int64, Int64, Int32, Int32),
+        int Function(int, int, int, int, int, int, int)
+      >('usb_host_proxy_submit');
+
+  // The export looks up the session before validating the operation. Open (9)
+  // is synchronous, so Submit rejects it before checking the session's state.
+  // This distinguishes a stopped session from one removed by usb_host_proxy_end.
+  bool sessionRegistered(int id) {
+    final status = _submit(id, 0, 9, 0, 0, 0, 0);
+    return switch (status) {
+      1 => false, // No registry entry.
+      6 => true, // Session found, operation rejected.
+      _ => throw StateError('Unexpected session probe status $status'),
+    };
+  }
+
   late final _usePipe = _library
       .lookupFunction<Void Function(Bool), void Function(bool)>(
         'usb_host_proxy_test_use_pipe',

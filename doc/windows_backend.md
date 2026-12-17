@@ -4,10 +4,36 @@ The Windows backend supports discovery, descriptor access, device events,
 logical connections, interface management and transfers through C++ and Dart FFI.
 It targets Windows 10 or 11 x64.
 Each Flutter engine has a native USB session shared by its `UsbManager` instances.
-Use it from the engine's root Dart isolate. The Flutter registrar provides the session ID, Dart
-holds opaque view references, and management operations use FFI. Session
-binding, discovery, native descriptor reads, WinUSB operations and device event
-reconciliation run on the shared Windows process thread pool.
+Use it from the engine's root Dart isolate. C++ owns attachment state, logical
+connections and WinUSB handles. Binding, discovery, descriptor reads from the
+hub, WinUSB operations and event reconciliation use the Windows thread pool.
+
+## Session binding and replies
+
+[`WindowsUsb`](../lib/src/windows/windows_usb.dart) owns the root isolate's
+binding future, session ID, receive port, device streams and pending operations.
+The first list, name/ID conversion, open or stream subscription starts binding.
+Reading a stream getter checks the engine synchronously. Subscribing starts
+the asynchronous work and reports binding errors through that stream.
+All callers share one attempt, including its failure. Each registrar
+`getSession` call retires its predecessor, so retrying on each manager would
+invalidate other callers' views.
+
+Dart resolves `usb_host_proxy_end` before requesting an ID. Once it has the
+ID, it opens a port with `keepIsolateAlive` disabled, attaches the native
+finalizer to `WindowsUsb` and awaits `usb_host_proxy_bind`. The finalizer
+covers hot restart during that wait and remains attached after success.
+On failure Dart closes the port if still open, detaches the finalizer,
+calls `usb_host_proxy_end` with that ID and rethrows the original error.
+Removing the registry entry is safe even if native shutdown has already
+started. A new root isolate binds after the previous session drains.
+
+`_WindowsApi` holds the DLL bindings. Stateless Dart helpers decode replies
+and translate errors. The receive port matches operation IDs to futures in
+`_pending` and transfer tokens to submissions in `_queued`. A queue acknowledgement
+settles the operation while the submission retains its IN destination until
+delivery or discard. Device views compare by the owning `WindowsUsb` instance
+and the native attachment ID.
 
 ## Discovery and descriptors
 
@@ -208,8 +234,9 @@ attachment may already be invalid by the time a listener receives the event.
 The pool posts events to the root isolate's receive port. Session retirement
 rejects new operations and schedules notification and connection cleanup.
 When Dart receives the retirement notification for a replaced session, it
-fails pending calls and closes both device event streams.
-A restarted root isolate binds a fresh session after the old handles close.
+fails pending calls, discards queued transfers, closes the port and closes
+both streams. Later calls in that isolate cannot create a replacement session.
+Repeated connection close remains safe after retirement.
 Worker calls can complete in a different order from submission. Await dependent
 operations such as `claimInterface()` before `setInterface()`.
 
@@ -245,7 +272,11 @@ Flutter and the Windows C++ toolchain. The standard smoke test checks discovery
 and rejects the synthetic device paths. The selected-device case reads real
 metadata. The [FFI fixture tests](../example/README.md#windows-ffi-fixture)
 cover diagnostics, bulk and control slices, queued request lifecycle and
-device events without USB hardware. The native session tests cover descriptor
+device events without USB hardware. The failed-bind run checks removal of
+the native registry entry and reuse of the original failure. The session
+test starts two listeners during binding and replaces the session through
+the registrar. This exercises retirement independently of an actual Flutter
+hot restart. The native session tests cover descriptor
 recovery, routing, isolation across devices and functions, and notification
 ordering during discovery.
 
